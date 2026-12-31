@@ -1,0 +1,462 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) streaming proofs across all 3 official
+/// Stanford PLY 1.0 encodings (`Ascii`, `BinaryLittleEndian`, `BinaryBigEndian`), `std.Tape`
+/// property round-trip tests, and zero-trap fuzzing tests on arbitrary byte inputs.
+namespace ply_mesh
+
+const TEST_FNV_PRIME: u64 = 0x0100_0000_01b3u64
+const TEST_FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+@inline(always)
+@overflow(wrap)
+priv fn tmix(h: u64, v: u64) -> u64 {
+    (h ^ v) * TEST_FNV_PRIME
+}
+
+/// Build a mesh with `v_count` vertices `(x,y,z,nx,ny,nz: float; r,g,b: uchar)` and `f_count`
+/// variable-length faces (alternating triangles and quads) in the given `Encoding`.
+priv fn make_streaming_mesh(enc: Encoding, v_count: u64, f_count: u64) -> Vec<u8> fails { PlyError } {
+    let hdr: Header = Header.new(enc)
+    hdr.comments.push("zero-alloc streaming fixture")
+    let ve: ElementDef = ElementDef.new("vertex", v_count)
+    ve.add_property(PropertyDef.scalar("x", .Float))?
+    ve.add_property(PropertyDef.scalar("y", .Float))?
+    ve.add_property(PropertyDef.scalar("z", .Float))?
+    ve.add_property(PropertyDef.scalar("nx", .Float))?
+    ve.add_property(PropertyDef.scalar("ny", .Float))?
+    ve.add_property(PropertyDef.scalar("nz", .Float))?
+    ve.add_property(PropertyDef.scalar("r", .UChar))?
+    ve.add_property(PropertyDef.scalar("g", .UChar))?
+    ve.add_property(PropertyDef.scalar("b", .UChar))?
+    hdr.elements.push(move ve)
+
+    let fe: ElementDef = ElementDef.new("face", f_count)
+    fe.add_property(PropertyDef.list("vertex_indices", .UChar, .Int))?
+    hdr.elements.push(move fe)
+
+    let w: PlyWriter = PlyWriter.with_capacity(enc, 4096u64)
+    w.write_header(hdr)?
+
+    let i: u64 = 0u64
+    while i < v_count {
+        let base: f32 = (i.to_i64() - 16i64).to_f32() * 0.125f32
+        w.write_f32(base)
+        w.write_f32(base + 0.5f32)
+        w.write_f32(-base * 0.5f32)
+        w.write_f32(0.0f32)
+        w.write_f32(0.5f32)
+        w.write_f32(-0.5f32)
+        w.write_u8((i & 255u64).to_u8())
+        w.write_u8(((i * 3u64) & 255u64).to_u8())
+        w.write_u8(((i * 7u64) & 255u64).to_u8())
+        w.end_element()
+        i += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < f_count {
+        let v0: i32 = (fi % v_count).to_i32()
+        let v1: i32 = ((fi + 1u64) % v_count).to_i32()
+        let v2: i32 = ((fi + 2u64) % v_count).to_i32()
+        if (fi & 1u64) == 0u64 {
+            w.write_list_i32(.UChar, [v0, v1, v2])?
+        } else {
+            let v3: i32 = ((fi + 3u64) % v_count).to_i32()
+            w.write_list_i32(.UChar, [v0, v1, v2, v3])?
+        }
+        w.end_element()
+        fi += 1u64
+    }
+
+    w.into_vec()
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_ascii_payload(
+    data: [u8],
+    payload_offset: u64,
+    v_count: u64,
+    f_count: u64,
+) -> u64 fails { PlyError } {
+    let lr: AsciiLineReader = AsciiLineReader.new(data, payload_offset)
+    let h: u64 = TEST_FNV_OFFSET
+
+    let i: u64 = 0u64
+    while i < v_count {
+        let line: AsciiTokenCursor = lr.require_line()?
+        h = tmix(h, std.f32.to_bits(line.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(line.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(line.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(line.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(line.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(line.read_f32()?).to_u64())
+        let r: u8 = line.read_u8()?
+        let g: u8 = line.read_u8()?
+        let b: u8 = line.read_u8()?
+        line.expect_end()?
+        h = tmix(h, (r.to_u64() << 16u64) | (g.to_u64() << 8u64) | b.to_u64())
+        i += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < f_count {
+        let line: AsciiTokenCursor = lr.require_line()?
+        let cnt: u64 = line.read_list_count(.UChar)?
+        h = tmix(h, cnt)
+        let k: u64 = 0u64
+        while k < cnt {
+            h = tmix(h, line.read_list_i32()?.to_u32().to_u64())
+            k += 1u64
+        }
+        line.expect_end()?
+        fi += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_binary_payload(
+    data: [u8],
+    payload_offset: u64,
+    enc: Encoding,
+    v_count: u64,
+    f_count: u64,
+) -> u64 fails { PlyError } {
+    let br: BinaryElementReader = BinaryElementReader.new(data, payload_offset, enc)?
+    let h: u64 = TEST_FNV_OFFSET
+
+    let i: u64 = 0u64
+    while i < v_count {
+        h = tmix(h, std.f32.to_bits(br.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(br.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(br.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(br.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(br.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(br.read_f32()?).to_u64())
+        let r: u8 = br.read_u8()?
+        let g: u8 = br.read_u8()?
+        let b: u8 = br.read_u8()?
+        h = tmix(h, (r.to_u64() << 16u64) | (g.to_u64() << 8u64) | b.to_u64())
+        i += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < f_count {
+        let lv: BinaryListView = br.read_list_view(.UChar, .Int)?
+        let cnt: u64 = lv.len()
+        h = tmix(h, cnt)
+        let k: u64 = 0u64
+        while k < cnt {
+            h = tmix(h, lv.get_i32(k)?.to_u32().to_u64())
+            k += 1u64
+        }
+        fi += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_unified_ply_cursor(
+    data: [u8],
+    payload_offset: u64,
+    enc: Encoding,
+    v_count: u64,
+    f_count: u64,
+) -> u64 fails { PlyError } {
+    let cur: PlyCursor = PlyCursor.new(data, payload_offset, enc)
+    let h: u64 = TEST_FNV_OFFSET
+
+    let i: u64 = 0u64
+    while i < v_count {
+        h = tmix(h, std.f32.to_bits(cur.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(cur.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(cur.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(cur.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(cur.read_f32()?).to_u64())
+        h = tmix(h, std.f32.to_bits(cur.read_f32()?).to_u64())
+        let r: u8 = cur.read_u8()?
+        let g: u8 = cur.read_u8()?
+        let b: u8 = cur.read_u8()?
+        cur.end_element()?
+        h = tmix(h, (r.to_u64() << 16u64) | (g.to_u64() << 8u64) | b.to_u64())
+        i += 1u64
+    }
+
+    let fi: u64 = 0u64
+    while fi < f_count {
+        let cnt: u64 = cur.read_list_count(.UChar)?
+        h = tmix(h, cnt)
+        let k: u64 = 0u64
+        while k < cnt {
+            h = tmix(h, cur.read_list_i32()?.to_u32().to_u64())
+            k += 1u64
+        }
+        cur.end_element()?
+        fi += 1u64
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_header_and_error(valid_ply: [u8], bad_ply: [u8]) -> u64 fails { PlyError } {
+    let hc: HeaderCursor = HeaderCursor.new(valid_ply)
+    let lines: u64 = 0u64
+    let pay_off: u64 = 0u64
+    loop {
+        let .Some(item) = hc.next_line()? else { break }
+        lines += 1u64
+        if item is .EndHeader { payload_offset } {
+            pay_off = payload_offset
+        }
+    }
+    let bad_hc: HeaderCursor = HeaderCursor.new(bad_ply)
+    let err: Result<Option<HeaderLineView>, PlyError> = try bad_hc.next_line()
+    assert err is .Err(_)
+    lines + pay_off
+}
+
+test "zero_alloc_proof_stream_ascii_mesh" {
+    let raw: Vec<u8> = make_streaming_mesh(.Ascii, 32u64, 24u64)?
+    let bytes: [u8] = raw.view_of()
+    let hdr: Header = parse_header(bytes)?
+    let h_line: u64 = zero_alloc_stream_ascii_payload(bytes, hdr.payload_offset, 32u64, 24u64)?
+    let h_cur: u64 = zero_alloc_stream_unified_ply_cursor(bytes, hdr.payload_offset, .Ascii, 32u64, 24u64)?
+    assert h_line == h_cur && h_line != 0u64
+}
+
+test "zero_alloc_proof_stream_binary_little_endian_mesh" {
+    let raw_asc: Vec<u8> = make_streaming_mesh(.Ascii, 32u64, 24u64)?
+    let ha: Header = parse_header(raw_asc.view_of())?
+    let h_asc: u64 = zero_alloc_stream_ascii_payload(raw_asc.view_of(), ha.payload_offset, 32u64, 24u64)?
+
+    let raw_le: Vec<u8> = make_streaming_mesh(.BinaryLittleEndian, 32u64, 24u64)?
+    let bytes: [u8] = raw_le.view_of()
+    let hdr: Header = parse_header(bytes)?
+    let h_bin: u64 = zero_alloc_stream_binary_payload(
+        bytes, hdr.payload_offset, .BinaryLittleEndian, 32u64, 24u64,
+    )?
+    let h_cur: u64 = zero_alloc_stream_unified_ply_cursor(
+        bytes, hdr.payload_offset, .BinaryLittleEndian, 32u64, 24u64,
+    )?
+    assert h_bin == h_cur
+    assert h_bin == h_asc
+}
+
+test "zero_alloc_proof_stream_binary_big_endian_mesh" {
+    let raw_le: Vec<u8> = make_streaming_mesh(.BinaryLittleEndian, 32u64, 24u64)?
+    let hle: Header = parse_header(raw_le.view_of())?
+    let h_le: u64 = zero_alloc_stream_binary_payload(
+        raw_le.view_of(), hle.payload_offset, .BinaryLittleEndian, 32u64, 24u64,
+    )?
+
+    let raw_be: Vec<u8> = make_streaming_mesh(.BinaryBigEndian, 32u64, 24u64)?
+    let bytes: [u8] = raw_be.view_of()
+    let hdr: Header = parse_header(bytes)?
+    let h_bin: u64 = zero_alloc_stream_binary_payload(
+        bytes, hdr.payload_offset, .BinaryBigEndian, 32u64, 24u64,
+    )?
+    let h_cur: u64 = zero_alloc_stream_unified_ply_cursor(
+        bytes, hdr.payload_offset, .BinaryBigEndian, 32u64, 24u64,
+    )?
+    assert h_bin == h_cur
+    assert h_bin == h_le
+}
+
+test "zero_alloc_proof_header_cursor_and_error_paths" {
+    let valid: str = "ply\nformat binary_little_endian 1.0\ncomment ok\nelement vertex 1\nproperty float x\nend_header\n"
+    let score: u64 = zero_alloc_scan_header_and_error(valid, "not_ply\n")?
+    assert score == 6u64 + valid.len()
+}
+
+// ---------------------------------------------------------------------------
+// Property & Fuzz Tests (`std.Tape`, Zero Traps)
+// ---------------------------------------------------------------------------
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+test "property_tape_writer_reader_roundtrip_all_three_encodings" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let encs: [Encoding; 3] = [.Ascii, .BinaryLittleEndian, .BinaryBigEndian]
+    let enc: Encoding = encs[t.pick(3u64)]
+    let v_count: u64 = 1u64 + t.pick(8u64)
+    let f_count: u64 = t.pick(6u64)
+
+    let hdr: Header = Header.new(enc)
+    hdr.comments.push("tape roundtrip")
+    let ve: ElementDef = ElementDef.new("vertex", v_count)
+    ve.add_property(PropertyDef.scalar("x", .Float))?
+    ve.add_property(PropertyDef.scalar("y", .Double))?
+    ve.add_property(PropertyDef.scalar("tag", .Short))?
+    ve.add_property(PropertyDef.scalar("r", .UChar))?
+    hdr.elements.push(move ve)
+
+    let fe: ElementDef = ElementDef.new("face", f_count)
+    fe.add_property(PropertyDef.list("vertex_indices", .UChar, .Int))?
+    hdr.elements.push(move fe)
+
+    let vb: ElementBlock = ElementBlock.new("vertex")
+    let i: u64 = 0u64
+    while i < v_count {
+        let kx: i64 = t.pick(4001u64).to_i64() - 2000i64
+        let ky: i64 = t.pick(4001u64).to_i64() - 2000i64
+        let tag_v: i16 = (t.pick(2001u64).to_i64() - 1000i64).to_i16()
+        let r_v: u8 = tape_u8(mut t)
+        let rec: ElementRecord = ElementRecord.new()
+        rec.values.push(.Float(kx.to_f32() * 0.125f32))
+        rec.values.push(.Double(ky.to_f64() * 0.0625))
+        rec.values.push(.Short(tag_v))
+        rec.values.push(.UChar(r_v))
+        vb.records.push(move rec)
+        i += 1u64
+    }
+
+    let fb: ElementBlock = ElementBlock.new("face")
+    let fi: u64 = 0u64
+    while fi < f_count {
+        let arity: u64 = 3u64 + t.pick(3u64) // 3, 4, or 5
+        let idxs: Vec<i32> = Vec.with_capacity<i32>(arity)
+        let k: u64 = 0u64
+        while k < arity {
+            idxs.push(t.pick(v_count).to_i32())
+            k += 1u64
+        }
+        let rec: ElementRecord = ElementRecord.new()
+        rec.values.push(.ListInt(move idxs))
+        fb.records.push(move rec)
+        fi += 1u64
+    }
+
+    let blocks: Vec<ElementBlock> = Vec.new<ElementBlock>()
+    blocks.push(move vb)
+    blocks.push(move fb)
+    let doc: PlyDocument = PlyDocument { header: move hdr, elements: move blocks }
+
+    let wire: Vec<u8> = write_document(doc)?
+    let parsed: PlyDocument = parse_document(wire.view_of())?
+    assert parsed.header.encoding == enc
+    assert parsed.header.elements == doc.header.elements
+    assert parsed.elements == doc.elements
+}
+
+test "property_tape_fast_float_parser_matches_stdlib" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Dyadic exact floats k / 32.0 with |k| <= 5000
+    let k: i64 = t.pick(10_001u64).to_i64() - 5000i64
+    let expected: f64 = k.to_f64() * 0.03125
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, expected)
+    let raw: [u8] = s
+
+    let p64: f64 = parse_ascii_f64(raw, 1u64, 0u64)?
+    let p32: f32 = parse_ascii_f32(raw, 1u64, 0u64)?
+    let ref64: f64 = std.num.parse_f64_bytes(raw) catch {
+        std.Malformed { .. } => 0.0,
+    }
+    assert std.f64.to_bits(p64) == std.f64.to_bits(ref64)
+    assert std.f32.to_bits(p32) == std.f32.to_bits(ref64.to_f32())
+}
+
+test "fuzz_tape_arbitrary_bytes_parse_header_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(160u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let mode: u64 = t.pick(2u64)
+    let i: u64 = 0u64
+    while i < n {
+        if mode == 0u64 {
+            raw.push(tape_u8(mut t))
+        } else {
+            let alphabet: [u8; 24] = [
+                'p', 'l', 'y', '\n', '\r', ' ', '\t', 'f', 'o', 'r', 'm', 'a',
+                't', '1', '.', '0', 'e', 'n', 'd', '_', 'h', 'c', 'i', '9',
+            ]
+            raw.push(alphabet[t.pick(24u64)])
+        }
+        i += 1u64
+    }
+
+    let s: [u8] = raw.view_of()
+    let r: Result<Header, PlyError> = try parse_header(s)
+    assert (r is .Ok(_) || r is .Err(_))
+
+    let hc: HeaderCursor = HeaderCursor.new(s)
+    let steps: u64 = 0u64
+    while steps < 64u64 {
+        let lr: Result<Option<HeaderLineView>, PlyError> = try hc.next_line()
+        match lr {
+            .Ok(.Some(_)) => steps += 1u64,
+            .Ok(.None) | .Err(_) => break,
+        }
+    }
+    assert hc.pos() <= s.len()
+}
+
+test "fuzz_tape_arbitrary_bytes_parse_document_and_helpers_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode: u64 = t.pick(4u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    if mode == 1u64 {
+        buf.push_str("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n")
+    } else if mode == 2u64 {
+        buf.push_str("ply\nformat binary_little_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n")
+    } else if mode == 3u64 {
+        buf.push_str("ply\nformat binary_big_endian 1.0\nelement vertex 2\nproperty float x\nproperty float y\nproperty float z\nelement face 2\nproperty list uchar int vertex_indices\nend_header\n")
+    }
+    let tail_n: u64 = t.pick(96u64)
+    let i: u64 = 0u64
+    while i < tail_n {
+        buf.push_byte(tape_u8(mut t))
+        i += 1u64
+    }
+    let s: [u8] = buf.view_of()
+
+    let r_doc: Result<PlyDocument, PlyError> = try parse_document(s)
+    assert (r_doc is .Ok(_) || r_doc is .Err(_))
+
+    let r_v: Result<Vec<Vertex3>, PlyError> = try read_vertices_xyz(s)
+    assert (r_v is .Ok(_) || r_v is .Err(_))
+
+    let r_f: Result<Vec<FaceIndices>, PlyError> = try read_faces_indices(s)
+    assert (r_f is .Ok(_) || r_f is .Err(_))
+}
+
+test "fuzz_tape_streaming_readers_zero_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(tape_u8(mut t))
+        i += 1u64
+    }
+    let s: [u8] = raw.view_of()
+
+    // Binary LE + BE readers must never trap on arbitrary bytes
+    let ble: BinaryElementReader = BinaryElementReader.little_endian(s, 0u64)
+    let _ = try ble.read_f32()
+    let _ = try ble.read_f64()
+    let _ = try ble.read_list_view(.UChar, .Int)
+    assert ble.pos() <= s.len()
+
+    let bbe: BinaryElementReader = BinaryElementReader.big_endian(s, 0u64)
+    let _ = try bbe.read_i16()
+    let _ = try bbe.read_i32()
+    let _ = try bbe.read_list_view(.Short, .Float)
+    assert bbe.pos() <= s.len()
+
+    // ASCII line reader must never trap on arbitrary bytes
+    let alr: AsciiLineReader = AsciiLineReader.new(s, 0u64)
+    let lines: u64 = 0u64
+    while lines < 16u64 {
+        let .Some(lc) = alr.next_line() else { break }
+        let _ = try lc.read_f32()
+        let _ = try lc.read_i32()
+        let _ = try lc.read_list_count(.UChar)
+        lines += 1u64
+    }
+    assert alr.pos() <= s.len()
+}

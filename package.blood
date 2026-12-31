@@ -1,0 +1,12 @@
+/// Pure Blood zero-allocation streaming parser, header/element schema model, and canonical
+/// writer/encoder for Stanford PLY 1.0 (Polygon File Format) across all three official
+/// encodings (`ascii 1.0`, `binary_little_endian 1.0`, `binary_big_endian 1.0`), used in
+/// 3D meshes, 3D Gaussian Splatting point clouds, photogrammetry, and robotics.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ply_mesh"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

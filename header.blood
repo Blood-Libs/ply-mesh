@@ -1,0 +1,1051 @@
+/// Stanford PLY 1.0 header & schema model, zero-allocation `HeaderCursor`, and strict
+/// `parse_header` parser supporting `\n` and `\r\n`, all 3 encodings, and all 16 official
+/// scalar type aliases.
+namespace ply_mesh
+
+/// Default anti-DoS safety ceiling on a single `element <name> <count>` declaration (1 billion).
+pub const DEFAULT_MAX_ELEMENT_COUNT: u64 = 1_000_000_000u64
+
+/// Official Stanford PLY 1.0 payload encoding.
+@derive(Copy, Eq, Show)
+pub enum Encoding {
+    /// Human-readable ASCII decimal text (`format ascii 1.0`).
+    Ascii
+    /// IEEE-754 / two's-complement little-endian binary (`format binary_little_endian 1.0`).
+    BinaryLittleEndian
+    /// IEEE-754 / two's-complement big-endian binary (`format binary_big_endian 1.0`).
+    BinaryBigEndian
+}
+
+/// Canonical Stanford PLY keyword for `enc`.
+@inline(always)
+pub fn Encoding.as_str(enc: Encoding) -> str {
+    match enc {
+        .Ascii => "ascii",
+        .BinaryLittleEndian => "binary_little_endian",
+        .BinaryBigEndian => "binary_big_endian",
+    }
+}
+
+/// Compact numeric tag (`1 = Ascii`, `2 = BinaryLittleEndian`, `3 = BinaryBigEndian`).
+@inline(always)
+pub fn Encoding.to_u8(enc: Encoding) -> u8 {
+    match enc {
+        .Ascii => 1u8,
+        .BinaryLittleEndian => 2u8,
+        .BinaryBigEndian => 3u8,
+    }
+}
+
+/// True if `enc` is a binary payload format (`BinaryLittleEndian` or `BinaryBigEndian`).
+@inline(always)
+pub fn Encoding.is_binary(enc: Encoding) -> bool {
+    match enc {
+        .Ascii => false,
+        .BinaryLittleEndian | .BinaryBigEndian => true,
+    }
+}
+
+/// True if `enc` is `BinaryLittleEndian`.
+@inline(always)
+pub fn Encoding.is_little_endian(enc: Encoding) -> bool {
+    enc is .BinaryLittleEndian
+}
+
+/// True if `enc` is `BinaryBigEndian`.
+@inline(always)
+pub fn Encoding.is_big_endian(enc: Encoding) -> bool {
+    enc is .BinaryBigEndian
+}
+
+/// Parse an encoding keyword from raw ASCII bytes.
+pub fn Encoding.parse_bytes(raw: [u8]) -> Encoding fails { PlyError } {
+    if std.bytes.eq(raw, "ascii") {
+        return .Ascii
+    }
+    if std.bytes.eq(raw, "binary_little_endian") {
+        return .BinaryLittleEndian
+    }
+    if std.bytes.eq(raw, "binary_big_endian") {
+        return .BinaryBigEndian
+    }
+    fail PlyError.new(.UnsupportedEncoding)
+}
+
+/// Stanford PLY format version (`major.minor`, canonically `1.0`).
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u16
+    pub minor: u8
+}
+
+/// Canonical Stanford PLY version `1.0`.
+@inline(always)
+pub fn Version.v1_0() -> Version {
+    Version { major: 1u16, minor: 0u8 }
+}
+
+/// True when `v` is `1.0`.
+@inline(always)
+pub fn Version.is_v1_0(v: Version) -> bool {
+    v.major == 1u16 && v.minor == 0u8
+}
+
+/// Parse `<major>.<minor>` unsigned decimal version bytes.
+pub fn Version.parse_bytes(raw: [u8]) -> Version fails { PlyError } {
+    let n: u64 = raw.len()
+    if n < 3u64 {
+        fail PlyError.new(.InvalidVersion)
+    }
+    let dot: u64 = std.bytes.find_byte(raw, 0u64, n, '.')
+    if dot == 0u64 || dot + 1u64 >= n {
+        fail PlyError.new(.InvalidVersion)
+    }
+    let maj: u64 = parse_u64_digits_strict(raw[0u64..dot], 0u64, 0u64, .InvalidVersion)?
+    let min: u64 = parse_u64_digits_strict(raw[dot + 1u64..n], 0u64, 0u64, .InvalidVersion)?
+    if maj > std.u16.MAX.to_u64() || min > std.u8.MAX.to_u64() {
+        fail PlyError.new(.InvalidVersion)
+    }
+    Version { major: maj.to_u16(), minor: min.to_u8() }
+}
+
+/// Stanford PLY scalar property data type (covering all 16 official aliases).
+@derive(Copy, Eq, Show)
+pub enum ScalarType {
+    /// Signed 8-bit integer (`char` / `int8`, `i8`).
+    Char
+    /// Unsigned 8-bit integer (`uchar` / `uint8`, `u8`).
+    UChar
+    /// Signed 16-bit integer (`short` / `int16`, `i16`).
+    Short
+    /// Unsigned 16-bit integer (`ushort` / `uint16`, `u16`).
+    UShort
+    /// Signed 32-bit integer (`int` / `int32`, `i32`).
+    Int
+    /// Unsigned 32-bit integer (`uint` / `uint32`, `u32`).
+    UInt
+    /// 32-bit IEEE-754 float (`float` / `float32`, `f32`).
+    Float
+    /// 64-bit IEEE-754 double (`double` / `float64`, `f64`).
+    Double
+}
+
+/// Parse any of the 16 official Stanford PLY scalar type names from raw bytes.
+pub fn ScalarType.parse_bytes(raw: [u8]) -> ScalarType fails { PlyError } {
+    let n: u64 = raw.len()
+    if n < 3u64 || n > 7u64 {
+        fail PlyError.new(.InvalidScalarType)
+    }
+    let b0: u8 = raw[0u64]
+    if b0 == 'f' {
+        if std.bytes.eq(raw, "float") || std.bytes.eq(raw, "float32") {
+            return .Float
+        }
+        if std.bytes.eq(raw, "float64") {
+            return .Double
+        }
+        fail PlyError.new(.InvalidScalarType)
+    }
+    if b0 == 'u' {
+        if std.bytes.eq(raw, "uchar") || std.bytes.eq(raw, "uint8") {
+            return .UChar
+        }
+        if std.bytes.eq(raw, "ushort") || std.bytes.eq(raw, "uint16") {
+            return .UShort
+        }
+        if std.bytes.eq(raw, "uint") || std.bytes.eq(raw, "uint32") {
+            return .UInt
+        }
+        fail PlyError.new(.InvalidScalarType)
+    }
+    if b0 == 'i' {
+        if std.bytes.eq(raw, "int") || std.bytes.eq(raw, "int32") {
+            return .Int
+        }
+        if std.bytes.eq(raw, "int8") {
+            return .Char
+        }
+        if std.bytes.eq(raw, "int16") {
+            return .Short
+        }
+        fail PlyError.new(.InvalidScalarType)
+    }
+    if b0 == 'c' && std.bytes.eq(raw, "char") {
+        return .Char
+    }
+    if b0 == 's' && std.bytes.eq(raw, "short") {
+        return .Short
+    }
+    if b0 == 'd' && std.bytes.eq(raw, "double") {
+        return .Double
+    }
+    fail PlyError.new(.InvalidScalarType)
+}
+
+/// Canonical Stanford PLY scalar name (`char`, `uchar`, `short`, `ushort`, `int`, `uint`, `float`, `double`).
+@inline(always)
+pub fn ScalarType.as_str(t: ScalarType) -> str {
+    match t {
+        .Char => "char",
+        .UChar => "uchar",
+        .Short => "short",
+        .UShort => "ushort",
+        .Int => "int",
+        .UInt => "uint",
+        .Float => "float",
+        .Double => "double",
+    }
+}
+
+/// Explicit-width Stanford PLY alias (`int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `float32`, `float64`).
+@inline(always)
+pub fn ScalarType.as_sized_str(t: ScalarType) -> str {
+    match t {
+        .Char => "int8",
+        .UChar => "uint8",
+        .Short => "int16",
+        .UShort => "uint16",
+        .Int => "int32",
+        .UInt => "uint32",
+        .Float => "float32",
+        .Double => "float64",
+    }
+}
+
+/// Binary wire width in bytes (`1`, `2`, `4`, or `8`).
+@inline(always)
+pub fn ScalarType.byte_size(t: ScalarType) -> u64 {
+    match t {
+        .Char | .UChar => 1u64,
+        .Short | .UShort => 2u64,
+        .Int | .UInt | .Float => 4u64,
+        .Double => 8u64,
+    }
+}
+
+/// True if `t` is an integer type (valid as a PLY list count type).
+@inline(always)
+pub fn ScalarType.is_integer(t: ScalarType) -> bool {
+    match t {
+        .Float | .Double => false,
+        _ => true,
+    }
+}
+
+/// True if `t` is a floating-point type (`Float` or `Double`).
+@inline(always)
+pub fn ScalarType.is_float(t: ScalarType) -> bool {
+    match t {
+        .Float | .Double => true,
+        _ => false,
+    }
+}
+
+/// True if `t` is a signed numeric type (`Char`, `Short`, `Int`, `Float`, `Double`).
+@inline(always)
+pub fn ScalarType.is_signed(t: ScalarType) -> bool {
+    match t {
+        .Char | .Short | .Int | .Float | .Double => true,
+        .UChar | .UShort | .UInt => false,
+    }
+}
+
+/// Compact numeric tag (`0..=7`).
+@inline(always)
+pub fn ScalarType.to_u8(t: ScalarType) -> u8 {
+    match t {
+        .Char => 0u8,
+        .UChar => 1u8,
+        .Short => 2u8,
+        .UShort => 3u8,
+        .Int => 4u8,
+        .UInt => 5u8,
+        .Float => 6u8,
+        .Double => 7u8,
+    }
+}
+
+/// Property data type: either a single `Scalar` or a length-prefixed `List`.
+@derive(Copy, Eq, Show)
+pub enum PropertyType {
+    /// Single scalar value.
+    Scalar(ScalarType)
+    /// Variable-length sequence prefixed by an integer `count_type` length followed by `item_type` values.
+    List {
+        pub count_type: ScalarType
+        pub item_type: ScalarType
+    }
+}
+
+/// True if `pt` is a `Scalar`.
+@inline(always)
+pub fn PropertyType.is_scalar(pt: PropertyType) -> bool {
+    pt is .Scalar(_)
+}
+
+/// True if `pt` is a `List`.
+@inline(always)
+pub fn PropertyType.is_list(pt: PropertyType) -> bool {
+    pt is .List { .. }
+}
+
+/// Fixed binary byte width if scalar, or `.None` if variable-length list.
+@inline(always)
+pub fn PropertyType.fixed_byte_size(pt: PropertyType) -> Option<u64> {
+    match pt {
+        .Scalar(st) => .Some(st.byte_size()),
+        .List { .. } => .None,
+    }
+}
+
+/// Validate that a `List` property uses an integer `count_type` (rejecting `float`/`double`).
+@inline(always)
+pub fn PropertyType.validate(pt: PropertyType) fails { PlyError } {
+    match pt {
+        .Scalar(_) => (),
+        .List { count_type, .. } => {
+            if !count_type.is_integer() {
+                fail PlyError.new(.InvalidListCountType)
+            }
+        },
+    }
+}
+
+/// Named property definition belonging to an `ElementDef`.
+@derive(Eq, Show)
+pub struct PropertyDef {
+    pub name: str
+    pub data_type: PropertyType
+}
+
+/// Construct a `PropertyDef`.
+pub fn PropertyDef.new(name: str, data_type: PropertyType) -> PropertyDef {
+    PropertyDef { name: name.clone(), data_type }
+}
+
+/// Construct a scalar `PropertyDef`.
+pub fn PropertyDef.scalar(name: str, scalar: ScalarType) -> PropertyDef {
+    PropertyDef { name: name.clone(), data_type: .Scalar(scalar) }
+}
+
+/// Construct a list `PropertyDef`.
+pub fn PropertyDef.list(name: str, count_type: ScalarType, item_type: ScalarType) -> PropertyDef {
+    PropertyDef { name: name.clone(), data_type: .List { count_type, item_type } }
+}
+
+/// Declaration of a PLY element block (e.g., `vertex`, `face`, `edge`) and its ordered properties.
+@derive(Eq, Show)
+pub struct ElementDef {
+    pub name: str
+    pub count: u64
+    pub properties: Vec<PropertyDef>
+}
+
+/// Construct an `ElementDef` with zero properties.
+pub fn ElementDef.new(name: str, count: u64) -> ElementDef {
+    ElementDef {
+        name: name.clone(),
+        count,
+        properties: Vec.new<PropertyDef>(),
+    }
+}
+
+/// Append a validated property to `elem`, rejecting invalid identifiers, float list count types,
+/// and duplicate property names within the element.
+pub fn ElementDef.add_property(mut elem: ElementDef, prop: PropertyDef) fails { PlyError } {
+    let pname: [u8] = prop.name
+    if !is_valid_ident(pname) {
+        fail PlyError.new(.InvalidIdentifier)
+    }
+    prop.data_type.validate()?
+    let n: u64 = elem.properties.len()
+    let i: u64 = 0u64
+    while i < n {
+        if elem.properties[i].name == prop.name {
+            fail PlyError.new(.DuplicateProperty)
+        }
+        i += 1u64
+    }
+    elem.properties.push(PropertyDef { name: prop.name.clone(), data_type: prop.data_type })
+}
+
+/// Look up a property by exact name, returning its 0-based index in `elem.properties`.
+pub fn ElementDef.find_property(elem: ElementDef, name: str) -> Option<u64> {
+    let n: u64 = elem.properties.len()
+    let i: u64 = 0u64
+    while i < n {
+        if elem.properties[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// True if any property of `elem` is a variable-length list.
+pub fn ElementDef.has_lists(elem: ElementDef) -> bool {
+    let n: u64 = elem.properties.len()
+    let i: u64 = 0u64
+    while i < n {
+        if elem.properties[i].data_type.is_list() {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Exact binary byte stride per element if all properties are scalars, or `.None` if any property
+/// is a list (or if the sum overflows `u64`).
+pub fn ElementDef.fixed_stride(elem: ElementDef) -> Option<u64> {
+    let stride: u64 = 0u64
+    let n: u64 = elem.properties.len()
+    let i: u64 = 0u64
+    while i < n {
+        match elem.properties[i].data_type {
+            .Scalar(st) => {
+                let sz: u64 = st.byte_size()
+                if stride > std.u64.MAX - sz {
+                    return .None
+                }
+                stride += sz
+            },
+            .List { .. } => return .None,
+        }
+        i += 1u64
+    }
+    .Some(stride)
+}
+
+/// Parsed Stanford PLY 1.0 file header.
+@derive(Eq, Show)
+pub struct Header {
+    pub encoding: Encoding
+    pub version: Version
+    pub comments: Vec<str>
+    pub obj_infos: Vec<str>
+    pub elements: Vec<ElementDef>
+    /// Byte offset immediately following the `end_header` line ending where the payload begins.
+    pub payload_offset: u64
+}
+
+/// Create an empty `Header` for `encoding` at version `1.0`.
+pub fn Header.new(encoding: Encoding) -> Header {
+    Header {
+        encoding,
+        version: Version.v1_0(),
+        comments: Vec.new<str>(),
+        obj_infos: Vec.new<str>(),
+        elements: Vec.new<ElementDef>(),
+        payload_offset: 0u64,
+    }
+}
+
+/// Look up an element definition by exact name, returning its 0-based index in `h.elements`.
+pub fn Header.find_element(h: Header, name: str) -> Option<u64> {
+    let n: u64 = h.elements.len()
+    let i: u64 = 0u64
+    while i < n {
+        if h.elements[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Number of distinct element types declared in the header.
+@inline(always)
+pub fn Header.element_count(h: Header) -> u64 {
+    h.elements.len()
+}
+
+/// Total number of element instances across all declared element blocks (checked for overflow).
+pub fn Header.total_elements(h: Header) -> u64 fails { PlyError } {
+    let total: u64 = 0u64
+    let n: u64 = h.elements.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u64 = h.elements[i].count
+        if total > std.u64.MAX - c {
+            fail PlyError.new(.CountOverflow)
+        }
+        total += c
+        i += 1u64
+    }
+    total
+}
+
+/// Validate header invariants for writing or consistency checking:
+/// version `1.0`, no line breaks in comments/`obj_info`, valid non-duplicate element and
+/// property identifiers, and integer-only list count types.
+pub fn Header.validate(h: Header) fails { PlyError } {
+    if !h.version.is_v1_0() {
+        fail PlyError.new(.UnsupportedVersion { major: h.version.major, minor: h.version.minor })
+    }
+    let ci: u64 = 0u64
+    while ci < h.comments.len() {
+        if has_line_break(h.comments[ci]) {
+            fail PlyError.new(.InconsistentWriter)
+        }
+        ci += 1u64
+    }
+    let oi: u64 = 0u64
+    while oi < h.obj_infos.len() {
+        if has_line_break(h.obj_infos[oi]) {
+            fail PlyError.new(.InconsistentWriter)
+        }
+        oi += 1u64
+    }
+    let en: u64 = h.elements.len()
+    let ei: u64 = 0u64
+    while ei < en {
+        let ename: [u8] = h.elements[ei].name
+        if !is_valid_ident(ename) {
+            fail PlyError.new(.InvalidIdentifier)
+        }
+        let ej: u64 = 0u64
+        while ej < ei {
+            if h.elements[ej].name == h.elements[ei].name {
+                fail PlyError.new(.DuplicateElement)
+            }
+            ej += 1u64
+        }
+        let pn: u64 = h.elements[ei].properties.len()
+        let pi: u64 = 0u64
+        while pi < pn {
+            let pname: [u8] = h.elements[ei].properties[pi].name
+            if !is_valid_ident(pname) {
+                fail PlyError.new(.InvalidIdentifier)
+            }
+            h.elements[ei].properties[pi].data_type.validate()?
+            let pj: u64 = 0u64
+            while pj < pi {
+                if h.elements[ei].properties[pj].name == h.elements[ei].properties[pi].name {
+                    fail PlyError.new(.DuplicateProperty)
+                }
+                pj += 1u64
+            }
+            pi += 1u64
+        }
+        ei += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal Zero-Alloc Header Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn is_horiz_ws(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn has_line_break(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] == '\n' || b[i] == '\r' {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Validate a PLY identifier (`[A-Za-z_][A-Za-z0-9_.-]*`, non-empty).
+@inline
+pub fn is_valid_ident(b: [u8]) -> bool {
+    let n: u64 = b.len()
+    if n == 0u64 {
+        return false
+    }
+    let c0: u8 = b[0u64]
+    let valid_first: bool = (c0 >= 'a' && c0 <= 'z')
+        || (c0 >= 'A' && c0 <= 'Z')
+        || c0 == '_'
+    if !valid_first {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        let c: u8 = b[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '-'
+            || c == '.'
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parse_u64_digits_strict(
+    raw: [u8],
+    line: u64,
+    offset: u64,
+    bad_kind: PlyErrorKind,
+) -> u64 fails { PlyError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail PlyError.at(line, offset, bad_kind)
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b < '0' || b > '9' {
+            fail PlyError.at(line, offset, bad_kind)
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > 1_844_674_407_370_955_161u64
+            || (acc == 1_844_674_407_370_955_161u64 && d > 5u64)
+        {
+            fail PlyError.at(line, offset, .CountOverflow)
+        }
+        acc = acc * 10u64 + d
+        i += 1u64
+    }
+    acc
+}
+
+@inline(always)
+priv fn next_horiz_token(line: [u8], mut pos: u64) -> Option<(u64, u64)> {
+    let n: u64 = line.len()
+    while pos < n && is_horiz_ws(line[pos]) {
+        pos += 1u64
+    }
+    if pos >= n {
+        return .None
+    }
+    let start: u64 = pos
+    while pos < n && !is_horiz_ws(line[pos]) {
+        pos += 1u64
+    }
+    .Some((start, pos))
+}
+
+@inline(always)
+priv fn has_more_horiz_tokens(line: [u8], pos: u64) -> bool {
+    let n: u64 = line.len()
+    let i: u64 = pos
+    while i < n {
+        if !is_horiz_ws(line[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Streaming Header Cursor
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single validated PLY header directive line.
+@derive(Copy, Eq)
+pub enum HeaderLineView {
+    /// Leading `ply` magic line.
+    Magic
+    /// `format <encoding> <version>` directive.
+    Format {
+        pub encoding: Encoding
+        pub version: Version
+    }
+    /// `comment [text]` line with borrowed UTF-8 payload bytes.
+    Comment([u8])
+    /// `obj_info [text]` line with borrowed UTF-8 payload bytes.
+    ObjInfo([u8])
+    /// `element <name> <count>` declaration with borrowed identifier bytes.
+    Element {
+        pub name: [u8]
+        pub count: u64
+    }
+    /// `property ... <name>` declaration with borrowed identifier bytes.
+    Property {
+        pub name: [u8]
+        pub data_type: PropertyType
+    }
+    /// `end_header` marker carrying the exact byte offset where the payload begins.
+    EndHeader {
+        pub payload_offset: u64
+    }
+}
+
+/// Zero-allocation cursor scanning Stanford PLY 1.0 header lines directly over `[u8]`.
+@derive(Copy)
+pub struct HeaderCursor {
+    priv data: [u8]
+    priv pos: u64
+    priv line: u64
+    priv saw_magic: bool
+    priv saw_format: bool
+    priv saw_element: bool
+    priv finished: bool
+    priv max_element_count: u64
+}
+
+/// Create a `HeaderCursor` starting at byte offset `0` using `DEFAULT_MAX_ELEMENT_COUNT`.
+@inline(always)
+pub fn HeaderCursor.new(data: [u8]) -> HeaderCursor {
+    HeaderCursor {
+        data,
+        pos: 0u64,
+        line: 0u64,
+        saw_magic: false,
+        saw_format: false,
+        saw_element: false,
+        finished: false,
+        max_element_count: DEFAULT_MAX_ELEMENT_COUNT,
+    }
+}
+
+/// Create a `HeaderCursor` with an explicit ceiling on `element <name> <count>`.
+@inline(always)
+pub fn HeaderCursor.with_max_count(data: [u8], max_element_count: u64) -> HeaderCursor {
+    HeaderCursor {
+        data,
+        pos: 0u64,
+        line: 0u64,
+        saw_magic: false,
+        saw_format: false,
+        saw_element: false,
+        finished: false,
+        max_element_count,
+    }
+}
+
+/// Current byte offset in the input buffer.
+@inline(always)
+pub fn HeaderCursor.pos(c: HeaderCursor) -> u64 {
+    c.pos
+}
+
+/// Current 1-indexed line number (last consumed header line).
+@inline(always)
+pub fn HeaderCursor.line(c: HeaderCursor) -> u64 {
+    c.line
+}
+
+/// True once `end_header` has been parsed.
+@inline(always)
+pub fn HeaderCursor.is_finished(c: HeaderCursor) -> bool {
+    c.finished
+}
+
+/// Scan and validate the next header line with **zero heap allocations**.
+///
+/// Returns `.None` once `end_header` has already been yielded; fails with `MissingEndHeader`
+/// if EOF is reached before `end_header`.
+pub fn HeaderCursor.next_line(mut c: HeaderCursor) -> Option<HeaderLineView> fails { PlyError } {
+    if c.finished {
+        return .None
+    }
+    let data: [u8] = c.data
+    let n: u64 = data.len()
+    let line_start: u64 = c.pos
+    if line_start >= n {
+        if !c.saw_magic {
+            fail PlyError.at(1u64, 0u64, .InvalidMagic)
+        }
+        fail PlyError.at(c.line + 1u64, line_start, .MissingEndHeader)
+    }
+
+    let line_no: u64 = c.line + 1u64
+    let nl: u64 = std.bytes.find_byte(data, line_start, n, '\n')
+    let next_pos: u64 = if nl < n { nl + 1u64 } else { n }
+    let line_end: u64 = if nl < n {
+        if nl > line_start && data[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    } else {
+        if n > line_start && data[n - 1u64] == '\r' { n - 1u64 } else { n }
+    }
+    c.pos = next_pos
+    c.line = line_no
+
+    let line: [u8] = data[line_start..line_end]
+    let llen: u64 = line.len()
+
+    // First line must be strictly `ply` (no leading whitespace, optional trailing horizontal ws)
+    if !c.saw_magic {
+        if llen < 3u64
+            || line[0u64] != 'p'
+            || line[1u64] != 'l'
+            || line[2u64] != 'y'
+            || has_more_horiz_tokens(line, 3u64)
+        {
+            fail PlyError.at(line_no, line_start, .InvalidMagic)
+        }
+        c.saw_magic = true
+        return .Some(.Magic)
+    }
+
+    if llen == 0u64 || is_horiz_ws(line[0u64]) {
+        fail PlyError.at(line_no, line_start, .UnknownHeaderDirective)
+    }
+
+    // Read leading directive keyword
+    let kw_end: u64 = 0u64
+    while kw_end < llen && !is_horiz_ws(line[kw_end]) {
+        kw_end += 1u64
+    }
+    let kw: [u8] = line[0u64..kw_end]
+    let k0: u8 = kw[0u64]
+
+    // `property ...` (most common header directive)
+    if k0 == 'p' && std.bytes.eq(kw, "property") {
+        if !c.saw_element {
+            fail PlyError.at(line_no, line_start, .PropertyWithoutElement)
+        }
+        let scan: u64 = kw_end
+        let .Some((t0s, t0e)) = next_horiz_token(line, mut scan) else {
+            fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+        }
+        let t0: [u8] = line[t0s..t0e]
+        if std.bytes.eq(t0, "list") {
+            let .Some((cs, ce)) = next_horiz_token(line, mut scan) else {
+                fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+            }
+            let .Some((is0, ie0)) = next_horiz_token(line, mut scan) else {
+                fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+            }
+            let .Some((ns, ne)) = next_horiz_token(line, mut scan) else {
+                fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+            }
+            if has_more_horiz_tokens(line, scan) {
+                fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+            }
+            let count_type: ScalarType = ScalarType.parse_bytes(line[cs..ce]) catch {
+                PlyError { kind, .. } => fail PlyError.at(line_no, line_start + cs, kind),
+            }
+            if !count_type.is_integer() {
+                fail PlyError.at(line_no, line_start + cs, .InvalidListCountType)
+            }
+            let item_type: ScalarType = ScalarType.parse_bytes(line[is0..ie0]) catch {
+                PlyError { kind, .. } => fail PlyError.at(line_no, line_start + is0, kind),
+            }
+            let pname: [u8] = line[ns..ne]
+            if !is_valid_ident(pname) {
+                fail PlyError.at(line_no, line_start + ns, .InvalidIdentifier)
+            }
+            return .Some(.Property {
+                name: pname,
+                data_type: .List { count_type, item_type },
+            })
+        }
+        let scalar_type: ScalarType = ScalarType.parse_bytes(t0) catch {
+            PlyError { kind, .. } => fail PlyError.at(line_no, line_start + t0s, kind),
+        }
+        let .Some((ns, ne)) = next_horiz_token(line, mut scan) else {
+            fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+        }
+        if has_more_horiz_tokens(line, scan) {
+            fail PlyError.at(line_no, line_start, .InvalidPropertySyntax)
+        }
+        let pname: [u8] = line[ns..ne]
+        if !is_valid_ident(pname) {
+            fail PlyError.at(line_no, line_start + ns, .InvalidIdentifier)
+        }
+        return .Some(.Property {
+            name: pname,
+            data_type: .Scalar(scalar_type),
+        })
+    }
+
+    // `element <name> <count>`
+    if k0 == 'e' && std.bytes.eq(kw, "element") {
+        let scan: u64 = kw_end
+        let .Some((ns, ne)) = next_horiz_token(line, mut scan) else {
+            fail PlyError.at(line_no, line_start, .InvalidIdentifier)
+        }
+        let .Some((cs, ce)) = next_horiz_token(line, mut scan) else {
+            fail PlyError.at(line_no, line_start, .InvalidElementCount)
+        }
+        if has_more_horiz_tokens(line, scan) {
+            fail PlyError.at(line_no, line_start, .InvalidElementCount)
+        }
+        let ename: [u8] = line[ns..ne]
+        if !is_valid_ident(ename) {
+            fail PlyError.at(line_no, line_start + ns, .InvalidIdentifier)
+        }
+        let count: u64 = parse_u64_digits_strict(
+            line[cs..ce],
+            line_no,
+            line_start + cs,
+            .InvalidElementCount,
+        )?
+        if count > c.max_element_count {
+            fail PlyError.at(line_no, line_start + cs, .CountOverflow)
+        }
+        c.saw_element = true
+        return .Some(.Element { name: ename, count })
+    }
+
+    // `end_header`
+    if k0 == 'e' && std.bytes.eq(kw, "end_header") {
+        if has_more_horiz_tokens(line, kw_end) {
+            fail PlyError.at(line_no, line_start, .UnknownHeaderDirective)
+        }
+        if !c.saw_format {
+            fail PlyError.at(line_no, line_start, .MissingFormat)
+        }
+        c.finished = true
+        return .Some(.EndHeader { payload_offset: next_pos })
+    }
+
+    // `format <encoding> 1.0`
+    if k0 == 'f' && std.bytes.eq(kw, "format") {
+        if c.saw_format {
+            fail PlyError.at(line_no, line_start, .DuplicateFormat)
+        }
+        let scan: u64 = kw_end
+        let .Some((es, ee)) = next_horiz_token(line, mut scan) else {
+            fail PlyError.at(line_no, line_start, .UnsupportedEncoding)
+        }
+        let .Some((vs, ve)) = next_horiz_token(line, mut scan) else {
+            fail PlyError.at(line_no, line_start, .InvalidVersion)
+        }
+        if has_more_horiz_tokens(line, scan) {
+            fail PlyError.at(line_no, line_start, .InvalidVersion)
+        }
+        let enc: Encoding = Encoding.parse_bytes(line[es..ee]) catch {
+            PlyError { kind, .. } => fail PlyError.at(line_no, line_start + es, kind),
+        }
+        let ver: Version = Version.parse_bytes(line[vs..ve]) catch {
+            PlyError { kind, .. } => fail PlyError.at(line_no, line_start + vs, kind),
+        }
+        if !ver.is_v1_0() {
+            fail PlyError.at(
+                line_no,
+                line_start + vs,
+                .UnsupportedVersion { major: ver.major, minor: ver.minor },
+            )
+        }
+        c.saw_format = true
+        return .Some(.Format { encoding: enc, version: ver })
+    }
+
+    // `comment [text]`
+    if k0 == 'c' && std.bytes.eq(kw, "comment") {
+        let text_start: u64 = kw_end
+        while text_start < llen && is_horiz_ws(line[text_start]) {
+            text_start += 1u64
+        }
+        let text: [u8] = line[text_start..llen]
+        std.bytes.validate_utf8(text) catch {
+            std.Malformed { .. } => fail PlyError.at(line_no, line_start + text_start, .InvalidUtf8),
+        }
+        return .Some(.Comment(text))
+    }
+
+    // `obj_info [text]`
+    if k0 == 'o' && std.bytes.eq(kw, "obj_info") {
+        let text_start: u64 = kw_end
+        while text_start < llen && is_horiz_ws(line[text_start]) {
+            text_start += 1u64
+        }
+        let text: [u8] = line[text_start..llen]
+        std.bytes.validate_utf8(text) catch {
+            std.Malformed { .. } => fail PlyError.at(line_no, line_start + text_start, .InvalidUtf8),
+        }
+        return .Some(.ObjInfo(text))
+    }
+
+    fail PlyError.at(line_no, line_start, .UnknownHeaderDirective)
+}
+
+// ---------------------------------------------------------------------------
+// Owned Header Parser
+// ---------------------------------------------------------------------------
+
+/// Parse a Stanford PLY 1.0 header into an owned `Header` model with an explicit ceiling
+/// on each declared `element <name> <count>`.
+pub fn parse_header_with_max_count(data: [u8], max_element_count: u64) -> Header fails { PlyError } {
+    let cur: HeaderCursor = HeaderCursor.with_max_count(data, max_element_count)
+    let encoding: Encoding = .Ascii
+    let version: Version = Version.v1_0()
+    let comments: Vec<str> = Vec.new<str>()
+    let obj_infos: Vec<str> = Vec.new<str>()
+    let elements: Vec<ElementDef> = Vec.new<ElementDef>()
+    let payload_offset: u64 = 0u64
+
+    loop {
+        let .Some(item) = cur.next_line()? else { break }
+        let line_no: u64 = cur.line()
+        let line_off: u64 = cur.pos()
+        match item {
+            .Magic => (),
+            .Format { encoding: enc, version: ver } => {
+                encoding = enc
+                version = ver
+            },
+            .Comment(raw) => {
+                let s: str = std.text.from_utf8_slice(raw) catch {
+                    std.Malformed { .. } => fail PlyError.at(line_no, line_off, .InvalidUtf8),
+                }
+                comments.push(move s)
+            },
+            .ObjInfo(raw) => {
+                let s: str = std.text.from_utf8_slice(raw) catch {
+                    std.Malformed { .. } => fail PlyError.at(line_no, line_off, .InvalidUtf8),
+                }
+                obj_infos.push(move s)
+            },
+            .Element { name, count } => {
+                let ename: str = std.text.from_utf8_slice(name) catch {
+                    std.Malformed { .. } => fail PlyError.at(line_no, line_off, .InvalidUtf8),
+                }
+                let ei: u64 = 0u64
+                while ei < elements.len() {
+                    if elements[ei].name == ename {
+                        fail PlyError.at(line_no, line_off, .DuplicateElement)
+                    }
+                    ei += 1u64
+                }
+                elements.push(ElementDef {
+                    name: move ename,
+                    count,
+                    properties: Vec.new<PropertyDef>(),
+                })
+            },
+            .Property { name, data_type } => {
+                if elements.is_empty() {
+                    fail PlyError.at(line_no, line_off, .PropertyWithoutElement)
+                }
+                let pname: str = std.text.from_utf8_slice(name) catch {
+                    std.Malformed { .. } => fail PlyError.at(line_no, line_off, .InvalidUtf8),
+                }
+                let top: u64 = elements.len() - 1u64
+                let pi: u64 = 0u64
+                while pi < elements[top].properties.len() {
+                    if elements[top].properties[pi].name == pname {
+                        fail PlyError.at(line_no, line_off, .DuplicateProperty)
+                    }
+                    pi += 1u64
+                }
+                elements[top].properties.push(PropertyDef { name: move pname, data_type })
+            },
+            .EndHeader { payload_offset: off } => {
+                payload_offset = off
+                break
+            },
+        }
+    }
+
+    Header {
+        encoding,
+        version,
+        comments,
+        obj_infos,
+        elements,
+        payload_offset,
+    }
+}
+
+/// Parse a Stanford PLY 1.0 header into an owned `Header` model using `DEFAULT_MAX_ELEMENT_COUNT`.
+pub fn parse_header(data: [u8]) -> Header fails { PlyError } {
+    parse_header_with_max_count(data, DEFAULT_MAX_ELEMENT_COUNT)?
+}

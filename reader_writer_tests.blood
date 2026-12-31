@@ -1,0 +1,633 @@
+/// Comprehensive tests for streaming readers (`BinaryElementReader`, `BinaryListView`,
+/// `AsciiLineReader`, `PlyCursor`), owned `PlyDocument`, 3D mesh helpers (`read_vertices_xyz`,
+/// `read_faces_indices`), canonical `PlyWriter`, round-trips across all 3 encodings, and error paths.
+namespace ply_mesh
+
+priv fn build_sample_mesh_doc(encoding: Encoding) -> PlyDocument fails { PlyError } {
+    let hdr: Header = Header.new(encoding)
+    hdr.comments.push("Stanford PLY sample mesh")
+    hdr.obj_infos.push("units meters")
+
+    let ve: ElementDef = ElementDef.new("vertex", 4u64)
+    ve.add_property(PropertyDef.scalar("x", .Float))?
+    ve.add_property(PropertyDef.scalar("y", .Float))?
+    ve.add_property(PropertyDef.scalar("z", .Float))?
+    ve.add_property(PropertyDef.scalar("nx", .Float))?
+    ve.add_property(PropertyDef.scalar("ny", .Float))?
+    ve.add_property(PropertyDef.scalar("nz", .Float))?
+    ve.add_property(PropertyDef.scalar("r", .UChar))?
+    ve.add_property(PropertyDef.scalar("g", .UChar))?
+    ve.add_property(PropertyDef.scalar("b", .UChar))?
+    hdr.elements.push(move ve)
+
+    let fe: ElementDef = ElementDef.new("face", 2u64)
+    fe.add_property(PropertyDef.list("vertex_indices", .UChar, .Int))?
+    hdr.elements.push(move fe)
+
+    let vb: ElementBlock = ElementBlock.new("vertex")
+    let xs: [f32; 4] = [0.0f32, 1.5f32, 1.5f32, -0.25f32]
+    let ys: [f32; 4] = [0.0f32, 0.0f32, 2.25f32, 2.25f32]
+    let zs: [f32; 4] = [-0.5f32, 0.125f32, 0.75f32, -1.0f32]
+    let rs: [u8; 4] = [255u8, 0u8, 128u8, 64u8]
+    let gs: [u8; 4] = [0u8, 255u8, 64u8, 192u8]
+    let bs: [u8; 4] = [12u8, 34u8, 200u8, 255u8]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let rec: ElementRecord = ElementRecord.new()
+        rec.values.push(.Float(xs[i]))
+        rec.values.push(.Float(ys[i]))
+        rec.values.push(.Float(zs[i]))
+        rec.values.push(.Float(0.0f32))
+        rec.values.push(.Float(0.0f32))
+        rec.values.push(.Float(1.0f32))
+        rec.values.push(.UChar(rs[i]))
+        rec.values.push(.UChar(gs[i]))
+        rec.values.push(.UChar(bs[i]))
+        vb.records.push(move rec)
+        i += 1u64
+    }
+
+    let fb: ElementBlock = ElementBlock.new("face")
+    // Triangle (0, 1, 2)
+    let f0_idx: Vec<i32> = Vec.new<i32>()
+    f0_idx.push(0i32)
+    f0_idx.push(1i32)
+    f0_idx.push(2i32)
+    let f0: ElementRecord = ElementRecord.new()
+    f0.values.push(.ListInt(move f0_idx))
+    fb.records.push(move f0)
+
+    // Quad (0, 1, 2, 3)
+    let f1_idx: Vec<i32> = Vec.new<i32>()
+    f1_idx.push(0i32)
+    f1_idx.push(1i32)
+    f1_idx.push(2i32)
+    f1_idx.push(3i32)
+    let f1: ElementRecord = ElementRecord.new()
+    f1.values.push(.ListInt(move f1_idx))
+    fb.records.push(move f1)
+
+    let blocks: Vec<ElementBlock> = Vec.new<ElementBlock>()
+    blocks.push(move vb)
+    blocks.push(move fb)
+    PlyDocument { header: move hdr, elements: move blocks }
+}
+
+test "reader_greg_turk_cube_ascii" {
+    let cube: str = "ply\n"
+    cube.push("format ascii 1.0\n")
+    cube.push("comment made by Greg Turk\n")
+    cube.push("comment this file is a cube\n")
+    cube.push("element vertex 8\n")
+    cube.push("property float x\n")
+    cube.push("property float y\n")
+    cube.push("property float z\n")
+    cube.push("element face 6\n")
+    cube.push("property list uchar int vertex_index\n")
+    cube.push("end_header\n")
+    cube.push("0 0 0\n0 0 1\n0 1 1\n0 1 0\n1 0 0\n1 0 1\n1 1 1\n1 1 0\n")
+    cube.push("4 0 1 2 3\n4 7 6 5 4\n4 0 4 5 1\n4 1 5 6 2\n4 2 6 7 3\n4 3 7 4 0\n")
+
+    let doc: PlyDocument = parse_document(cube)?
+    assert doc.header.comments.len() == 2u64
+    assert doc.elements.len() == 2u64
+    assert doc.elements[0u64].records.len() == 8u64
+    assert doc.elements[1u64].records.len() == 6u64
+
+    let verts: Vec<Vertex3> = read_vertices_xyz(cube)?
+    assert verts.len() == 8u64
+    assert verts[0u64] == Vertex3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    assert verts[6u64] == Vertex3 { x: 1.0f32, y: 1.0f32, z: 1.0f32 }
+
+    let faces: Vec<FaceIndices> = read_faces_indices(cube)?
+    assert faces.len() == 6u64
+    assert faces[0u64].indices.len() == 4u64
+    assert faces[0u64].indices[0u64] == 0i32 && faces[0u64].indices[3u64] == 3i32
+    assert faces[5u64].indices[0u64] == 3i32 && faces[5u64].indices[3u64] == 0i32
+}
+
+test "reader_all_scalar_types_extremes_across_all_three_encodings" {
+    let encodings: [Encoding; 3] = [.Ascii, .BinaryLittleEndian, .BinaryBigEndian]
+    let ei: u64 = 0u64
+    while ei < 3u64 {
+        let enc: Encoding = encodings[ei]
+        let hdr: Header = Header.new(enc)
+        let elem: ElementDef = ElementDef.new("point", 2u64)
+        elem.add_property(PropertyDef.scalar("a", .Char))?
+        elem.add_property(PropertyDef.scalar("b", .UChar))?
+        elem.add_property(PropertyDef.scalar("c", .Short))?
+        elem.add_property(PropertyDef.scalar("d", .UShort))?
+        elem.add_property(PropertyDef.scalar("e", .Int))?
+        elem.add_property(PropertyDef.scalar("f", .UInt))?
+        elem.add_property(PropertyDef.scalar("g", .Float))?
+        elem.add_property(PropertyDef.scalar("h", .Double))?
+        hdr.elements.push(move elem)
+
+        let w: PlyWriter = PlyWriter.with_capacity(enc, 256u64)
+        w.write_header(hdr)?
+        // Record 0: minimum signed / zero unsigned / negative float
+        w.write_i8(-128i8)
+        w.write_u8(0u8)
+        w.write_i16(-32768i16)
+        w.write_u16(0u16)
+        w.write_i32(-2_147_483_648i32)
+        w.write_u32(0u32)
+        w.write_f32(-123.375f32)
+        w.write_f64(-98765.0625)
+        w.end_element()
+        // Record 1: maximum signed / maximum unsigned / positive float
+        w.write_i8(127i8)
+        w.write_u8(255u8)
+        w.write_i16(32767i16)
+        w.write_u16(65_535u16)
+        w.write_i32(2_147_483_647i32)
+        w.write_u32(4_294_967_295u32)
+        w.write_f32(42.125f32)
+        w.write_f64(1024.03125)
+        w.end_element()
+
+        let bytes: [u8] = w.as_bytes()
+        let doc: PlyDocument = parse_document(bytes)?
+        assert doc.elements.len() == 1u64
+        let r0: ElementRecord = doc.elements[0u64].records[0u64]
+        assert r0.values[0u64] == .Char(-128i8)
+        assert r0.values[1u64] == .UChar(0u8)
+        assert r0.values[2u64] == .Short(-32768i16)
+        assert r0.values[3u64] == .UShort(0u16)
+        assert r0.values[4u64] == .Int(-2_147_483_648i32)
+        assert r0.values[5u64] == .UInt(0u32)
+        assert r0.values[6u64] == .Float(-123.375f32)
+        assert r0.values[7u64] == .Double(-98765.0625)
+
+        let r1: ElementRecord = doc.elements[0u64].records[1u64]
+        assert r1.values[0u64] == .Char(127i8)
+        assert r1.values[1u64] == .UChar(255u8)
+        assert r1.values[2u64] == .Short(32767i16)
+        assert r1.values[3u64] == .UShort(65_535u16)
+        assert r1.values[4u64] == .Int(2_147_483_647i32)
+        assert r1.values[5u64] == .UInt(4_294_967_295u32)
+        assert r1.values[6u64] == .Float(42.125f32)
+        assert r1.values[7u64] == .Double(1024.03125)
+
+        ei += 1u64
+    }
+}
+
+test "writer_roundtrip_ascii_exact" {
+    let doc: PlyDocument = build_sample_mesh_doc(.Ascii)?
+    let encoded: Vec<u8> = write_document(doc)?
+    let parsed: PlyDocument = parse_document(encoded.view_of())?
+    assert parsed.header.encoding == .Ascii
+    assert parsed.header.comments == doc.header.comments
+    assert parsed.header.obj_infos == doc.header.obj_infos
+    assert parsed.header.elements == doc.header.elements
+    assert parsed.elements == doc.elements
+}
+
+test "writer_roundtrip_binary_le_exact_and_byte_order" {
+    let doc: PlyDocument = build_sample_mesh_doc(.BinaryLittleEndian)?
+    let encoded: Vec<u8> = write_document(doc)?
+    let parsed: PlyDocument = parse_document(encoded.view_of())?
+    assert parsed.header.encoding == .BinaryLittleEndian
+    assert parsed.header.elements == doc.header.elements
+    assert parsed.elements == doc.elements
+
+    // Verify wire byte order directly: ushort 0x1234 -> [0x34, 0x12], uint 0x01020304 -> [04, 03, 02, 01]
+    let hdr: Header = Header.new(.BinaryLittleEndian)
+    let elem: ElementDef = ElementDef.new("t", 1u64)
+    elem.add_property(PropertyDef.scalar("s", .UShort))?
+    elem.add_property(PropertyDef.scalar("i", .UInt))?
+    hdr.elements.push(move elem)
+    let w: PlyWriter = PlyWriter.new(.BinaryLittleEndian)
+    w.write_header(hdr)?
+    let p0: u64 = w.len()
+    w.write_u16(0x1234u16)
+    w.write_u32(0x0102_0304u32)
+    let b: [u8] = w.as_bytes()
+    assert b[p0] == 0x34u8 && b[p0 + 1u64] == 0x12u8
+    assert b[p0 + 2u64] == 0x04u8 && b[p0 + 3u64] == 0x03u8 && b[p0 + 4u64] == 0x02u8 && b[p0 + 5u64] == 0x01u8
+}
+
+test "writer_roundtrip_binary_be_exact_and_byte_order" {
+    let doc: PlyDocument = build_sample_mesh_doc(.BinaryBigEndian)?
+    let encoded: Vec<u8> = write_document(doc)?
+    let parsed: PlyDocument = parse_document(encoded.view_of())?
+    assert parsed.header.encoding == .BinaryBigEndian
+    assert parsed.header.elements == doc.header.elements
+    assert parsed.elements == doc.elements
+
+    // Verify wire byte order directly: ushort 0x1234 -> [0x12, 0x34], uint 0x01020304 -> [01, 02, 03, 04]
+    let hdr: Header = Header.new(.BinaryBigEndian)
+    let elem: ElementDef = ElementDef.new("t", 1u64)
+    elem.add_property(PropertyDef.scalar("s", .UShort))?
+    elem.add_property(PropertyDef.scalar("i", .UInt))?
+    hdr.elements.push(move elem)
+    let w: PlyWriter = PlyWriter.new(.BinaryBigEndian)
+    w.write_header(hdr)?
+    let p0: u64 = w.len()
+    w.write_u16(0x1234u16)
+    w.write_u32(0x0102_0304u32)
+    let b: [u8] = w.as_bytes()
+    assert b[p0] == 0x12u8 && b[p0 + 1u64] == 0x34u8
+    assert b[p0 + 2u64] == 0x01u8 && b[p0 + 3u64] == 0x02u8 && b[p0 + 4u64] == 0x03u8 && b[p0 + 5u64] == 0x04u8
+}
+
+test "reader_binary_list_view_all_item_types_le_and_be" {
+    let encs: [Encoding; 2] = [.BinaryLittleEndian, .BinaryBigEndian]
+    let ei: u64 = 0u64
+    while ei < 2u64 {
+        let enc: Encoding = encs[ei]
+        let hdr: Header = Header.new(enc)
+        let e: ElementDef = ElementDef.new("lists", 1u64)
+        e.add_property(PropertyDef.list("l_i8", .UChar, .Char))?
+        e.add_property(PropertyDef.list("l_u8", .UShort, .UChar))?
+        e.add_property(PropertyDef.list("l_i16", .UInt, .Short))?
+        e.add_property(PropertyDef.list("l_u16", .Char, .UShort))?
+        e.add_property(PropertyDef.list("l_i32", .Short, .Int))?
+        e.add_property(PropertyDef.list("l_u32", .Int, .UInt))?
+        e.add_property(PropertyDef.list("l_f32", .UChar, .Float))?
+        e.add_property(PropertyDef.list("l_f64", .UChar, .Double))?
+        hdr.elements.push(move e)
+
+        let w: PlyWriter = PlyWriter.with_capacity(enc, 256u64)
+        w.write_header(hdr)?
+        w.write_list_i8(.UChar, [-10i8, 20i8])?
+        w.write_list_u8(.UShort, [1u8, 200u8, 255u8])?
+        w.write_list_i16(.UInt, [-1000i16, 2000i16])?
+        w.write_list_u16(.Char, [10u16, 50000u16])?
+        w.write_list_i32(.Short, [-500_000i32, 0i32, 999_999i32])?
+        w.write_list_u32(.Int, [42u32, 3_000_000_000u32])?
+        w.write_list_f32(.UChar, [-0.5f32, 3.25f32])?
+        w.write_list_f64(.UChar, [1.125, -8.5])?
+
+        let raw: [u8] = w.as_bytes()
+        let parsed_h: Header = parse_header(raw)?
+        let br: BinaryElementReader = BinaryElementReader.from_header(raw, parsed_h)?
+
+        let v0: BinaryListView = br.read_list_view(.UChar, .Char)?
+        assert v0.len() == 2u64 && v0.get_i8(0u64)? == -10i8 && v0.get_i8(1u64)? == 20i8
+
+        let v1: BinaryListView = br.read_list_view(.UShort, .UChar)?
+        assert v1.len() == 3u64 && v1.get_u8(2u64)? == 255u8
+
+        let v2: BinaryListView = br.read_list_view(.UInt, .Short)?
+        assert v2.len() == 2u64 && v2.get_i16(0u64)? == -1000i16 && v2.get_i16(1u64)? == 2000i16
+
+        let v3: BinaryListView = br.read_list_view(.Char, .UShort)?
+        assert v3.len() == 2u64 && v3.get_u16(1u64)? == 50000u16
+
+        let v4: BinaryListView = br.read_list_view(.Short, .Int)?
+        assert v4.len() == 3u64 && v4.get_i32(0u64)? == -500_000i32 && v4.get_i32(2u64)? == 999_999i32
+
+        let v5: BinaryListView = br.read_list_view(.Int, .UInt)?
+        assert v5.len() == 2u64 && v5.get_u32(1u64)? == 3_000_000_000u32
+
+        let v6: BinaryListView = br.read_list_view(.UChar, .Float)?
+        assert v6.len() == 2u64 && v6.get_f32(0u64)? == -0.5f32 && v6.get_f32(1u64)? == 3.25f32
+
+        let v7: BinaryListView = br.read_list_view(.UChar, .Double)?
+        assert v7.len() == 2u64 && v7.get_f64(0u64)? == 1.125 && v7.get_f64(1u64)? == -8.5
+        assert v7.get_scalar(1u64)? == .Double(-8.5)
+        assert br.is_eof()
+
+        // Also round-trip via parse_document -> write_document -> parse_document
+        let d1: PlyDocument = parse_document(raw)?
+        let re: Vec<u8> = write_document(d1)?
+        let d2: PlyDocument = parse_document(re.view_of())?
+        assert d1.elements == d2.elements
+
+        ei += 1u64
+    }
+}
+
+test "reader_ascii_crlf_spaces_exponents_and_no_trailing_newline" {
+    let txt: str = "ply\r\n"
+    txt.push("format ascii 1.0\r\n")
+    txt.push("element sample 3\r\n")
+    txt.push("property int id\r\n")
+    txt.push("property float a\r\n")
+    txt.push("property double b\r\n")
+    txt.push("end_header\r\n")
+    txt.push("  +7   1.5e-2   -8e3  \r\n")
+    txt.push("\t-0\t-0.0\t+1.25E+2\r\n")
+    txt.push("42 0.125 6.28318530718") // no trailing newline!
+
+    let doc: PlyDocument = parse_document(txt)?
+    assert doc.elements[0u64].records.len() == 3u64
+    assert doc.elements[0u64].records[0u64].values[0u64] == .Int(7i32)
+    assert doc.elements[0u64].records[0u64].values[2u64] == .Double(-8000.0)
+    assert doc.elements[0u64].records[1u64].values[0u64] == .Int(0i32)
+    assert doc.elements[0u64].records[1u64].values[2u64] == .Double(125.0)
+    assert doc.elements[0u64].records[2u64].values[0u64] == .Int(42i32)
+    assert doc.elements[0u64].records[2u64].values[1u64] == .Float(0.125f32)
+}
+
+test "reader_gaussian_splatting_and_mesh_helpers_with_extra_attrs" {
+    let hdr: Header = Header.new(.BinaryLittleEndian)
+    let cam: ElementDef = ElementDef.new("camera", 1u64)
+    cam.add_property(PropertyDef.scalar("focal", .Float))?
+    hdr.elements.push(move cam)
+
+    let ve: ElementDef = ElementDef.new("vertex", 3u64)
+    ve.add_property(PropertyDef.scalar("x", .Float))?
+    ve.add_property(PropertyDef.scalar("y", .Float))?
+    ve.add_property(PropertyDef.scalar("z", .Float))?
+    ve.add_property(PropertyDef.scalar("f_dc_0", .Float))?
+    ve.add_property(PropertyDef.scalar("opacity", .Float))?
+    hdr.elements.push(move ve)
+
+    let fe: ElementDef = ElementDef.new("face", 1u64)
+    fe.add_property(PropertyDef.scalar("mat_id", .UChar))?
+    fe.add_property(PropertyDef.list("vertex_indices", .UShort, .UShort))?
+    hdr.elements.push(move fe)
+
+    let w: PlyWriter = PlyWriter.with_capacity(.BinaryLittleEndian, 256u64)
+    w.write_header(hdr)?
+    // camera
+    w.write_f32(50.0f32)
+    // 3 vertices with SH/opacity tail
+    w.write_f32(1.0f32); w.write_f32(2.0f32); w.write_f32(3.0f32); w.write_f32(0.5f32); w.write_f32(0.9f32)
+    w.write_f32(4.0f32); w.write_f32(5.0f32); w.write_f32(6.0f32); w.write_f32(-0.5f32); w.write_f32(0.8f32)
+    w.write_f32(-1.0f32); w.write_f32(0.25f32); w.write_f32(7.5f32); w.write_f32(0.0f32); w.write_f32(1.0f32)
+    // 1 face with leading mat_id + ushort list
+    w.write_u8(7u8)
+    w.write_list_u16(.UShort, [0u16, 1u16, 2u16])?
+
+    let bytes: [u8] = w.as_bytes()
+    let verts: Vec<Vertex3> = read_vertices_xyz(bytes)?
+    assert verts.len() == 3u64
+    assert verts[0u64] == Vertex3 { x: 1.0f32, y: 2.0f32, z: 3.0f32 }
+    assert verts[1u64] == Vertex3 { x: 4.0f32, y: 5.0f32, z: 6.0f32 }
+    assert verts[2u64] == Vertex3 { x: -1.0f32, y: 0.25f32, z: 7.5f32 }
+
+    let faces: Vec<FaceIndices> = read_faces_indices(bytes)?
+    assert faces.len() == 1u64
+    assert faces[0u64].indices.len() == 3u64
+    assert faces[0u64].indices[0u64] == 0i32
+    assert faces[0u64].indices[1u64] == 1i32
+    assert faces[0u64].indices[2u64] == 2i32
+}
+
+test "reader_errors_truncated_payload_and_lists" {
+    // Binary truncated scalar
+    let bin_short: str = "ply\nformat binary_little_endian 1.0\nelement v 1\nproperty float x\nend_header\nab"
+    let r0: Result<PlyDocument, PlyError> = try parse_document(bin_short)
+    assert r0 is .Err(PlyError { kind: .TruncatedPayload, .. })
+
+    // Binary truncated list (says count=3 ints = 12 bytes, only 4 bytes follow)
+    let hdr: Header = Header.new(.BinaryLittleEndian)
+    let fe: ElementDef = ElementDef.new("face", 1u64)
+    fe.add_property(PropertyDef.list("vertex_indices", .UChar, .Int))?
+    hdr.elements.push(move fe)
+    let w: PlyWriter = PlyWriter.new(.BinaryLittleEndian)
+    w.write_header(hdr)?
+    w.write_u8(3u8)
+    w.write_i32(0i32)
+    let r1: Result<PlyDocument, PlyError> = try parse_document(w.as_bytes())
+    assert r1 is .Err(PlyError { kind: .TruncatedList, .. })
+
+    // ASCII truncated lines
+    let asc_short: str = "ply\nformat ascii 1.0\nelement v 2\nproperty int x\nend_header\n10\n"
+    let r2: Result<PlyDocument, PlyError> = try parse_document(asc_short)
+    assert r2 is .Err(PlyError { kind: .TruncatedPayload, .. })
+
+    // ASCII missing property token on line
+    let asc_miss: str = "ply\nformat ascii 1.0\nelement v 1\nproperty int x\nproperty int y\nend_header\n10\n"
+    let r3: Result<PlyDocument, PlyError> = try parse_document(asc_miss)
+    assert r3 is .Err(PlyError { kind: .MissingPropertyValue, .. })
+
+    // ASCII truncated list
+    let asc_tlist: str = "ply\nformat ascii 1.0\nelement f 1\nproperty list uchar int idx\nend_header\n4 0 1 2\n"
+    let r4: Result<PlyDocument, PlyError> = try parse_document(asc_tlist)
+    assert r4 is .Err(PlyError { kind: .TruncatedList, .. })
+
+    // ASCII unexpected trailing tokens
+    let asc_extra: str = "ply\nformat ascii 1.0\nelement v 1\nproperty int x\nend_header\n10 20\n"
+    let r5: Result<PlyDocument, PlyError> = try parse_document(asc_extra)
+    assert r5 is .Err(PlyError { kind: .TrailingTokens, .. })
+}
+
+test "reader_errors_invalid_numbers_and_negative_list_count" {
+    let bad_f0: str = "ply\nformat ascii 1.0\nelement v 1\nproperty float x\nend_header\nfive\n"
+    let r0: Result<PlyDocument, PlyError> = try parse_document(bad_f0)
+    assert r0 is .Err(PlyError { kind: .InvalidFloat, .. })
+
+    let bad_f1: str = "ply\nformat ascii 1.0\nelement v 1\nproperty double x\nend_header\n++3.14\n"
+    let r1: Result<PlyDocument, PlyError> = try parse_document(bad_f1)
+    assert r1 is .Err(PlyError { kind: .InvalidFloat, .. })
+
+    let bad_f2: str = "ply\nformat ascii 1.0\nelement v 1\nproperty float x\nend_header\n1.2.3\n"
+    let r2: Result<PlyDocument, PlyError> = try parse_document(bad_f2)
+    assert r2 is .Err(PlyError { kind: .InvalidFloat, .. })
+
+    let bad_f3: str = "ply\nformat ascii 1.0\nelement v 1\nproperty float x\nend_header\n1e\n"
+    let r3: Result<PlyDocument, PlyError> = try parse_document(bad_f3)
+    assert r3 is .Err(PlyError { kind: .InvalidFloat, .. })
+
+    let bad_u8: str = "ply\nformat ascii 1.0\nelement v 1\nproperty uchar c\nend_header\n256\n"
+    let r4: Result<PlyDocument, PlyError> = try parse_document(bad_u8)
+    assert r4 is .Err(PlyError { kind: .InvalidInteger, .. })
+
+    let neg_u8: str = "ply\nformat ascii 1.0\nelement v 1\nproperty uchar c\nend_header\n-1\n"
+    let r5: Result<PlyDocument, PlyError> = try parse_document(neg_u8)
+    assert r5 is .Err(PlyError { kind: .InvalidInteger, .. })
+
+    // Negative signed list count in ASCII
+    let neg_lc: str = "ply\nformat ascii 1.0\nelement f 1\nproperty list int int idx\nend_header\n-2 0 1\n"
+    let r6: Result<PlyDocument, PlyError> = try parse_document(neg_lc)
+    assert r6 is .Err(PlyError { kind: .InvalidListCountType, .. })
+
+    // Negative signed list count in binary
+    let hdr: Header = Header.new(.BinaryLittleEndian)
+    let fe: ElementDef = ElementDef.new("f", 1u64)
+    fe.add_property(PropertyDef.list("idx", .Char, .Int))?
+    hdr.elements.push(move fe)
+    let w: PlyWriter = PlyWriter.new(.BinaryLittleEndian)
+    w.write_header(hdr)?
+    w.write_i8(-3i8)
+    let r7: Result<PlyDocument, PlyError> = try parse_document(w.as_bytes())
+    assert r7 is .Err(PlyError { kind: .InvalidListCountType, .. })
+}
+
+test "reader_encoding_and_type_mismatch_errors" {
+    let asc: str = "ply\nformat ascii 1.0\nelement v 1\nproperty float x\nend_header\n1.0\n"
+    let ha: Header = parse_header(asc)?
+    let r_bin: Result<BinaryElementReader, PlyError> = try BinaryElementReader.from_header(asc, ha)
+    assert r_bin is .Err(PlyError { kind: .EncodingMismatch, .. })
+
+    let bin: str = "ply\nformat binary_little_endian 1.0\nelement v 1\nproperty float x\nend_header\n1234"
+    let hb: Header = parse_header(bin)?
+    let r_asc: Result<AsciiLineReader, PlyError> = try AsciiLineReader.from_header(bin, hb)
+    assert r_asc is .Err(PlyError { kind: .EncodingMismatch, .. })
+
+    // Missing element/property in mesh helpers
+    let r_no_v: Result<Vec<Vertex3>, PlyError> = try read_vertices_xyz(asc)
+    assert r_no_v is .Err(PlyError { kind: .ElementNotFound, .. })
+
+    let r_no_f: Result<Vec<FaceIndices>, PlyError> = try read_faces_indices(asc)
+    assert r_no_f is .Err(PlyError { kind: .ElementNotFound, .. })
+}
+
+test "writer_consistency_and_validation_errors" {
+    // Newline in comment rejected
+    let h_bad_c: Header = Header.new(.Ascii)
+    h_bad_c.comments.push("bad\ncomment")
+    let w0: PlyWriter = PlyWriter.new(.Ascii)
+    let r0: Result<(), PlyError> = try w0.write_header(h_bad_c)
+    assert r0 is .Err(PlyError { kind: .InconsistentWriter, .. })
+
+    // Duplicate write_header rejected
+    let h_ok: Header = Header.new(.Ascii)
+    let w1: PlyWriter = PlyWriter.new(.Ascii)
+    w1.write_header(h_ok)?
+    let r1: Result<(), PlyError> = try w1.write_header(h_ok)
+    assert r1 is .Err(PlyError { kind: .InconsistentWriter, .. })
+
+    // List count overflow for uchar (256 > 255)
+    let r2: Result<(), PlyError> = try w1.write_list_count(.UChar, 256u64)
+    assert r2 is .Err(PlyError { kind: .CountOverflow, .. })
+
+    // Float list count rejected by writer
+    let r3: Result<(), PlyError> = try w1.write_list_count(.Float, 3u64)
+    assert r3 is .Err(PlyError { kind: .InvalidListCountType, .. })
+
+    // Type mismatch in write_property_value
+    let r4: Result<(), PlyError> = try w1.write_property_value(.Scalar(.Int), .Float(1.0f32))
+    assert r4 is .Err(PlyError { kind: .TypeMismatch, .. })
+
+    // Document record count mismatch
+    let bad_doc: PlyDocument = build_sample_mesh_doc(.Ascii)?
+    bad_doc.header.elements[0u64].count = 99u64
+    let r5: Result<Vec<u8>, PlyError> = try write_document(bad_doc)
+    assert r5 is .Err(PlyError { kind: .InconsistentWriter, .. })
+}
+
+test "reader_ply_cursor_unified_streaming_all_three_encodings" {
+    let encs: [Encoding; 3] = [.Ascii, .BinaryLittleEndian, .BinaryBigEndian]
+    let ei: u64 = 0u64
+    while ei < 3u64 {
+        let doc: PlyDocument = build_sample_mesh_doc(encs[ei])?
+        let raw: Vec<u8> = write_document(doc)?
+        let bytes: [u8] = raw.view_of()
+        let hdr: Header = parse_header(bytes)?
+        let cur: PlyCursor = PlyCursor.from_header(bytes, hdr)
+
+        // Read 4 vertices uniformly
+        let vi: u64 = 0u64
+        while vi < 4u64 {
+            let x: f32 = cur.read_f32()?
+            let y: f32 = cur.read_f32()?
+            let z: f32 = cur.read_f32()?
+            let _ = cur.read_f32()?
+            let _ = cur.read_f32()?
+            let nz: f32 = cur.read_f32()?
+            let r: u8 = cur.read_u8()?
+            let g: u8 = cur.read_u8()?
+            let b: u8 = cur.read_u8()?
+            cur.end_element()?
+            assert nz == 1.0f32
+            if vi == 0u64 {
+                assert x == 0.0f32 && y == 0.0f32 && z == -0.5f32 && r == 255u8 && g == 0u8 && b == 12u8
+            }
+            if vi == 3u64 {
+                assert x == -0.25f32 && y == 2.25f32 && z == -1.0f32 && r == 64u8 && g == 192u8 && b == 255u8
+            }
+            vi += 1u64
+        }
+
+        // Read 2 faces uniformly (1 tri + 1 quad)
+        let c0: u64 = cur.read_list_count(.UChar)?
+        assert c0 == 3u64
+        assert cur.read_list_i32()? == 0i32
+        assert cur.read_list_i32()? == 1i32
+        assert cur.read_list_i32()? == 2i32
+        cur.end_element()?
+
+        let c1: u64 = cur.read_list_count(.UChar)?
+        assert c1 == 4u64
+        assert cur.read_list_i32()? == 0i32
+        assert cur.read_list_i32()? == 1i32
+        assert cur.read_list_i32()? == 2i32
+        assert cur.read_list_i32()? == 3i32
+        cur.end_element()?
+
+        assert cur.is_eof()
+        ei += 1u64
+    }
+}
+
+test "reader_typed_helpers_ascii_double_and_binary_be_and_list_view_bounds" {
+    // ASCII PLY with double coordinates in non-standard order (r, z, y, x) + face with vertex_index
+    let txt: str = "ply\n"
+    txt.push("format ascii 1.0\n")
+    txt.push("element meta 1\n")
+    txt.push("property int version_tag\n")
+    txt.push("element vertex 2\n")
+    txt.push("property uchar r\n")
+    txt.push("property double z\n")
+    txt.push("property double y\n")
+    txt.push("property double x\n")
+    txt.push("element face 2\n")
+    txt.push("property list uint16 uint16 vertex_index\n")
+    txt.push("end_header\n")
+    txt.push("99\n")
+    txt.push("255 3.5 2.25 1.125\n")
+    txt.push("128 -0.5 0.0 -4.75\n")
+    txt.push("3 0 1 0\n")
+    txt.push("4 0 1 1 0\n")
+
+    let verts: Vec<Vertex3> = read_vertices_xyz(txt)?
+    assert verts.len() == 2u64
+    assert verts[0u64] == Vertex3 { x: 1.125f32, y: 2.25f32, z: 3.5f32 }
+    assert verts[1u64] == Vertex3 { x: -4.75f32, y: 0.0f32, z: -0.5f32 }
+
+    let faces: Vec<FaceIndices> = read_faces_indices(txt)?
+    assert faces.len() == 2u64
+    assert faces[0u64].indices.len() == 3u64 && faces[0u64].indices[1u64] == 1i32
+    assert faces[1u64].indices.len() == 4u64 && faces[1u64].indices[3u64] == 0i32
+
+    // Verify BinaryListView type mismatch & out-of-bounds error
+    let hdr: Header = Header.new(.BinaryBigEndian)
+    let fe: ElementDef = ElementDef.new("face", 1u64)
+    fe.add_property(PropertyDef.list("vertex_indices", .UChar, .Float))?
+    hdr.elements.push(move fe)
+    let w: PlyWriter = PlyWriter.new(.BinaryBigEndian)
+    w.write_header(hdr)?
+    w.write_list_f32(.UChar, [1.5f32, -2.5f32])?
+    let raw: [u8] = w.as_bytes()
+    let ph: Header = parse_header(raw)?
+    let br: BinaryElementReader = BinaryElementReader.from_header(raw, ph)?
+    let lv: BinaryListView = br.read_list_view(.UChar, .Float)?
+    assert lv.len() == 2u64 && !lv.is_empty()
+    assert lv.get_f32(0u64)? == 1.5f32
+    assert lv.get_f32(1u64)? == -2.5f32
+    let r_tm: Result<i32, PlyError> = try lv.get_i32(0u64)
+    assert r_tm is .Err(PlyError { kind: .TypeMismatch, .. })
+    let r_oob: Result<f32, PlyError> = try lv.get_f32(2u64)
+    assert r_oob is .Err(PlyError { kind: .TruncatedList, .. })
+}
+
+test "reader_ascii_float_edge_cases_neg_zero_and_long_decimals" {
+    let nz32: f32 = parse_ascii_f32("-0.0", 1u64, 0u64)?
+    assert std.f32.to_bits(nz32) == 0x8000_0000u32
+
+    let nz64: f64 = parse_ascii_f64("-0.0", 1u64, 0u64)?
+    assert std.f64.to_bits(nz64) == 0x8000_0000_0000_0000u64
+
+    let pz32: f32 = parse_ascii_f32("+0.0", 1u64, 0u64)?
+    assert std.f32.to_bits(pz32) == 0u32
+
+    // Long decimal triggering stdlib fallback (> 7 digits for f32, > 15 digits for f64)
+    let long32: f32 = parse_ascii_f32("12345678.5", 1u64, 0u64)?
+    assert long32 == 12345678.5f32
+
+    let sci32: f32 = parse_ascii_f32("-1.25e-2", 1u64, 0u64)?
+    assert sci32 == -0.0125f32
+
+    let sci64: f64 = parse_ascii_f64("6.283185307179586", 1u64, 0u64)?
+    let ref64: f64 = std.num.parse_f64_bytes("6.283185307179586") catch {
+        std.Malformed { .. } => 0.0,
+    }
+    assert std.f64.to_bits(sci64) == std.f64.to_bits(ref64)
+}
+

@@ -1,0 +1,98 @@
+/// Zero-allocation error taxonomy for Stanford PLY 1.0 parsing, validation, and encoding.
+///
+/// Both `PlyErrorKind` and `PlyError` are `@derive(Copy, Eq, Show)` with zero heap
+/// allocations so streaming readers and `@budget(max_heap_allocs: 0)` kernels remain
+/// completely allocation-free on both success and error paths.
+namespace ply_mesh
+
+/// Specific kind of recoverable Stanford PLY syntax, validation, or encoding error.
+@derive(Copy, Eq, Show)
+pub enum PlyErrorKind {
+    /// Input ended before completing the header, scalar, or element.
+    UnexpectedEof
+    /// First header line was not the required `ply` magic signature.
+    InvalidMagic
+    /// Header reached `end_header` without a `format <encoding> <version>` directive.
+    MissingFormat
+    /// Header contained more than one `format` directive.
+    DuplicateFormat
+    /// Unrecognized payload encoding (expected `ascii`, `binary_little_endian`, or `binary_big_endian`).
+    UnsupportedEncoding
+    /// Malformed format version string (expected `<major>.<minor>` unsigned decimal integers).
+    InvalidVersion
+    /// Format version is not supported (Stanford PLY specifies `1.0`).
+    UnsupportedVersion { pub major: u16, pub minor: u8 }
+    /// Encountered an unrecognized or blank directive line inside the header.
+    UnknownHeaderDirective
+    /// Input ended before encountering the `end_header` line.
+    MissingEndHeader
+    /// Encountered a `property` directive before any `element` directive.
+    PropertyWithoutElement
+    /// Header declared two `element` directives with the same name.
+    DuplicateElement
+    /// An `element` declared two `property` directives with the same name.
+    DuplicateProperty
+    /// Element or property identifier was empty or contained invalid characters.
+    InvalidIdentifier
+    /// Element count could not be parsed as a non-negative integer.
+    InvalidElementCount
+    /// Element count, list length, or computed byte span overflowed safety bounds.
+    CountOverflow
+    /// Unrecognized scalar type token (not one of the 16 official Stanford PLY aliases).
+    InvalidScalarType
+    /// List count type was a floating-point type (`float`/`double`), or runtime count was negative.
+    InvalidListCountType
+    /// Malformed `property` declaration (missing or extra tokens).
+    InvalidPropertySyntax
+    /// Header text (comment, `obj_info`, identifier) contained invalid UTF-8 bytes.
+    InvalidUtf8
+    /// ASCII integer token was malformed or out of range for the target scalar type.
+    InvalidInteger
+    /// ASCII floating-point token was malformed or not a valid number.
+    InvalidFloat
+    /// Binary or ASCII payload ended before all declared properties/elements were read.
+    TruncatedPayload
+    /// List property ended before all `count` list items could be read.
+    TruncatedList
+    /// ASCII element line contained fewer tokens than required by its schema.
+    MissingPropertyValue
+    /// ASCII element line contained unexpected trailing tokens after all declared properties.
+    TrailingTokens
+    /// Operation incompatible with the header encoding (e.g., binary reader on ASCII PLY).
+    EncodingMismatch
+    /// Requested property or scalar conversion did not match the declared schema type.
+    TypeMismatch
+    /// Requested element name was not declared in the PLY header.
+    ElementNotFound
+    /// Requested property name was not declared on the target element.
+    PropertyNotFound
+    /// Writer state or document structure was inconsistent with the declared PLY header.
+    InconsistentWriter
+}
+
+/// Recoverable Stanford PLY parse, validation, or write error carrying a 1-indexed source
+/// `line` (`0` for binary payload or standalone errors) and byte `offset` (`0` when N/A).
+@derive(Copy, Eq, Show)
+pub struct PlyError {
+    pub line: u64
+    pub offset: u64
+    pub kind: PlyErrorKind
+}
+
+/// Construct a `PlyError` with both 1-indexed line number and byte offset.
+@inline(always)
+pub fn PlyError.at(line: u64, offset: u64, kind: PlyErrorKind) -> PlyError {
+    PlyError { line, offset, kind }
+}
+
+/// Construct a `PlyError` at a byte offset in a binary payload (`line == 0`).
+@inline(always)
+pub fn PlyError.at_offset(offset: u64, kind: PlyErrorKind) -> PlyError {
+    PlyError { line: 0u64, offset, kind }
+}
+
+/// Construct a standalone `PlyError` without stream coordinates (`line == 0, offset == 0`).
+@inline(always)
+pub fn PlyError.new(kind: PlyErrorKind) -> PlyError {
+    PlyError { line: 0u64, offset: 0u64, kind }
+}

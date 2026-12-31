@@ -1,0 +1,569 @@
+/// Canonical Stanford PLY 1.0 writer/encoder over `std.bytes.Bytes` supporting all three
+/// official encodings (`ascii 1.0`, `binary_little_endian 1.0`, `binary_big_endian 1.0`),
+/// streaming scalar/list element emission, and one-shot `PlyDocument` serialization with
+/// exact round-trip fidelity.
+namespace ply_mesh
+
+@inline(always)
+@overflow(wrap)
+priv fn i8_to_u8(v: i8) -> u8 {
+    v.to_u8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i16_to_u16(v: i16) -> u16 {
+    v.to_u16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i32_to_u32(v: i32) -> u32 {
+    v.to_u32()
+}
+
+/// Format an `f64` into `buf` with shortest exact decimal representation and lowercase `'e'`
+/// (compatible with strict Stanford PLY / `ply-rs` ASCII grammars).
+priv fn push_ascii_f64(mut buf: std.bytes.Bytes, v: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, v)
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 'E' {
+            buf.push_byte('e')
+        } else {
+            buf.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Buffered Stanford PLY 1.0 encoder over a reusable `std.bytes.Bytes` buffer.
+pub struct PlyWriter {
+    priv buf: std.bytes.Bytes
+    priv encoding: Encoding
+    priv at_line_start: bool
+    priv header_written: bool
+}
+
+/// Create a new empty `PlyWriter` for `encoding`.
+pub fn PlyWriter.new(encoding: Encoding) -> PlyWriter {
+    PlyWriter {
+        buf: std.bytes.Bytes.new(),
+        encoding,
+        at_line_start: true,
+        header_written: false,
+    }
+}
+
+/// Create a new `PlyWriter` with pre-allocated capacity in bytes.
+pub fn PlyWriter.with_capacity(encoding: Encoding, cap: u64) -> PlyWriter {
+    PlyWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        encoding,
+        at_line_start: true,
+        header_written: false,
+    }
+}
+
+/// Reset the writer buffer and state while preserving allocated capacity.
+pub fn PlyWriter.clear(mut w: PlyWriter) {
+    w.buf.clear()
+    w.at_line_start = true
+    w.header_written = false
+}
+
+/// Active output encoding.
+@inline(always)
+pub fn PlyWriter.encoding(w: PlyWriter) -> Encoding {
+    w.encoding
+}
+
+/// Current number of encoded bytes in the output buffer.
+@inline(always)
+pub fn PlyWriter.len(w: PlyWriter) -> u64 {
+    w.buf.len()
+}
+
+/// True if no bytes have been written yet.
+@inline(always)
+pub fn PlyWriter.is_empty(w: PlyWriter) -> bool {
+    w.buf.is_empty()
+}
+
+/// Borrow the encoded PLY bytes without copying.
+@inline(always)
+pub fn PlyWriter.as_bytes(w: PlyWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the writer and return its underlying `std.bytes.Bytes` without copying.
+pub fn PlyWriter.into_bytes(move w: PlyWriter) -> std.bytes.Bytes {
+    match move w {
+        PlyWriter { buf, .. } => move buf,
+    }
+}
+
+/// Consume the writer and return its encoded bytes as `Vec<u8>` without copying.
+pub fn PlyWriter.into_vec(move w: PlyWriter) -> Vec<u8> {
+    w.into_bytes().into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Header Emission
+// ---------------------------------------------------------------------------
+
+/// Validate and write a canonical Stanford PLY 1.0 header (`ply`, `format <enc> 1.0`,
+/// `comment`, `obj_info`, `element`, `property`, `end_header\n`), synchronizing `w.encoding`
+/// to `header.encoding`.
+pub fn PlyWriter.write_header(mut w: PlyWriter, header: Header) fails { PlyError } {
+    if w.header_written {
+        fail PlyError.new(.InconsistentWriter)
+    }
+    header.validate()?
+    w.encoding = header.encoding
+
+    w.buf.push_str("ply\nformat ")
+    w.buf.push_str(header.encoding.as_str())
+    w.buf.push_byte(' ')
+    w.buf.push_u64(header.version.major.to_u64())
+    w.buf.push_byte('.')
+    w.buf.push_u64(header.version.minor.to_u64())
+    w.buf.push_byte('\n')
+
+    let ci: u64 = 0u64
+    while ci < header.comments.len() {
+        w.buf.push_str("comment")
+        if !header.comments[ci].is_empty() {
+            w.buf.push_byte(' ')
+            w.buf.push_str(header.comments[ci])
+        }
+        w.buf.push_byte('\n')
+        ci += 1u64
+    }
+
+    let oi: u64 = 0u64
+    while oi < header.obj_infos.len() {
+        w.buf.push_str("obj_info")
+        if !header.obj_infos[oi].is_empty() {
+            w.buf.push_byte(' ')
+            w.buf.push_str(header.obj_infos[oi])
+        }
+        w.buf.push_byte('\n')
+        oi += 1u64
+    }
+
+    let ei: u64 = 0u64
+    while ei < header.elements.len() {
+        w.buf.push_str("element ")
+        w.buf.push_str(header.elements[ei].name)
+        w.buf.push_byte(' ')
+        w.buf.push_u64(header.elements[ei].count)
+        w.buf.push_byte('\n')
+
+        let pi: u64 = 0u64
+        while pi < header.elements[ei].properties.len() {
+            w.buf.push_str("property ")
+            match header.elements[ei].properties[pi].data_type {
+                .Scalar(st) => {
+                    w.buf.push_str(st.as_str())
+                    w.buf.push_byte(' ')
+                },
+                .List { count_type, item_type } => {
+                    w.buf.push_str("list ")
+                    w.buf.push_str(count_type.as_str())
+                    w.buf.push_byte(' ')
+                    w.buf.push_str(item_type.as_str())
+                    w.buf.push_byte(' ')
+                },
+            }
+            w.buf.push_str(header.elements[ei].properties[pi].name)
+            w.buf.push_byte('\n')
+            pi += 1u64
+        }
+        ei += 1u64
+    }
+
+    w.buf.push_str("end_header\n")
+    w.at_line_start = true
+    w.header_written = true
+}
+
+// ---------------------------------------------------------------------------
+// Scalar & List Payload Emission (Ascii, BinaryLittleEndian, BinaryBigEndian)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn write_ascii_sep(mut w: PlyWriter) {
+    if w.at_line_start {
+        w.at_line_start = false
+    } else {
+        w.buf.push_byte(' ')
+    }
+}
+
+/// Write a signed 8-bit integer (`char`/`int8`).
+@inline(always)
+pub fn PlyWriter.write_i8(mut w: PlyWriter, v: i8) {
+    if w.encoding is .Ascii {
+        write_ascii_sep(mut w)
+        w.buf.push_i64(v.to_i64())
+    } else {
+        w.buf.push_byte(i8_to_u8(v))
+    }
+}
+
+/// Write an unsigned 8-bit integer (`uchar`/`uint8`).
+@inline(always)
+pub fn PlyWriter.write_u8(mut w: PlyWriter, v: u8) {
+    if w.encoding is .Ascii {
+        write_ascii_sep(mut w)
+        w.buf.push_u64(v.to_u64())
+    } else {
+        w.buf.push_byte(v)
+    }
+}
+
+/// Write a signed 16-bit integer (`short`/`int16`).
+@inline(always)
+pub fn PlyWriter.write_i16(mut w: PlyWriter, v: i16) {
+    match w.encoding {
+        .Ascii => {
+            write_ascii_sep(mut w)
+            w.buf.push_i64(v.to_i64())
+        },
+        .BinaryLittleEndian => w.buf.push_u16_le(i16_to_u16(v)),
+        .BinaryBigEndian => w.buf.push_u16_be(i16_to_u16(v)),
+    }
+}
+
+/// Write an unsigned 16-bit integer (`ushort`/`uint16`).
+@inline(always)
+pub fn PlyWriter.write_u16(mut w: PlyWriter, v: u16) {
+    match w.encoding {
+        .Ascii => {
+            write_ascii_sep(mut w)
+            w.buf.push_u64(v.to_u64())
+        },
+        .BinaryLittleEndian => w.buf.push_u16_le(v),
+        .BinaryBigEndian => w.buf.push_u16_be(v),
+    }
+}
+
+/// Write a signed 32-bit integer (`int`/`int32`).
+@inline(always)
+pub fn PlyWriter.write_i32(mut w: PlyWriter, v: i32) {
+    match w.encoding {
+        .Ascii => {
+            write_ascii_sep(mut w)
+            w.buf.push_i64(v.to_i64())
+        },
+        .BinaryLittleEndian => w.buf.push_u32_le(i32_to_u32(v)),
+        .BinaryBigEndian => w.buf.push_u32_be(i32_to_u32(v)),
+    }
+}
+
+/// Write an unsigned 32-bit integer (`uint`/`uint32`).
+@inline(always)
+pub fn PlyWriter.write_u32(mut w: PlyWriter, v: u32) {
+    match w.encoding {
+        .Ascii => {
+            write_ascii_sep(mut w)
+            w.buf.push_u64(v.to_u64())
+        },
+        .BinaryLittleEndian => w.buf.push_u32_le(v),
+        .BinaryBigEndian => w.buf.push_u32_be(v),
+    }
+}
+
+/// Write a 32-bit IEEE-754 float (`float`/`float32`).
+@inline(always)
+pub fn PlyWriter.write_f32(mut w: PlyWriter, v: f32) {
+    match w.encoding {
+        .Ascii => {
+            write_ascii_sep(mut w)
+            push_ascii_f64(mut w.buf, v.to_f64())
+        },
+        .BinaryLittleEndian => w.buf.push_u32_le(std.f32.to_bits(v)),
+        .BinaryBigEndian => w.buf.push_u32_be(std.f32.to_bits(v)),
+    }
+}
+
+/// Write a 64-bit IEEE-754 double (`double`/`float64`).
+@inline(always)
+pub fn PlyWriter.write_f64(mut w: PlyWriter, v: f64) {
+    match w.encoding {
+        .Ascii => {
+            write_ascii_sep(mut w)
+            push_ascii_f64(mut w.buf, v)
+        },
+        .BinaryLittleEndian => w.buf.push_u64_le(std.f64.to_bits(v)),
+        .BinaryBigEndian => w.buf.push_u64_be(std.f64.to_bits(v)),
+    }
+}
+
+/// Write a dynamically typed `ScalarValue`.
+@inline
+pub fn PlyWriter.write_scalar(mut w: PlyWriter, v: ScalarValue) {
+    match v {
+        .Char(x) => w.write_i8(x),
+        .UChar(x) => w.write_u8(x),
+        .Short(x) => w.write_i16(x),
+        .UShort(x) => w.write_u16(x),
+        .Int(x) => w.write_i32(x),
+        .UInt(x) => w.write_u32(x),
+        .Float(x) => w.write_f32(x),
+        .Double(x) => w.write_f64(x),
+    }
+}
+
+/// Write a list length prefix validated against `count_type` (rejects float count types and overflow).
+pub fn PlyWriter.write_list_count(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    count: u64,
+) fails { PlyError } {
+    match count_type {
+        .Char => {
+            if count > 127u64 {
+                fail PlyError.new(.CountOverflow)
+            }
+            w.write_i8(count.to_i8())
+        },
+        .UChar => {
+            if count > 255u64 {
+                fail PlyError.new(.CountOverflow)
+            }
+            w.write_u8(count.to_u8())
+        },
+        .Short => {
+            if count > 32_767u64 {
+                fail PlyError.new(.CountOverflow)
+            }
+            w.write_i16(count.to_i16())
+        },
+        .UShort => {
+            if count > 65_535u64 {
+                fail PlyError.new(.CountOverflow)
+            }
+            w.write_u16(count.to_u16())
+        },
+        .Int => {
+            if count > 2_147_483_647u64 {
+                fail PlyError.new(.CountOverflow)
+            }
+            w.write_i32(count.to_i32())
+        },
+        .UInt => {
+            if count > 4_294_967_295u64 {
+                fail PlyError.new(.CountOverflow)
+            }
+            w.write_u32(count.to_u32())
+        },
+        .Float | .Double => fail PlyError.new(.InvalidListCountType),
+    }
+}
+
+/// Write a list of `i8` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_i8(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [i8],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_i8(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `u8` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_u8(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [u8],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_u8(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `i16` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_i16(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [i16],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_i16(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `u16` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_u16(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [u16],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_u16(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `i32` values prefixed by `count_type` (common for polygon faces).
+pub fn PlyWriter.write_list_i32(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [i32],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_i32(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `u32` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_u32(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [u32],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_u32(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `f32` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_f32(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [f32],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_f32(items[i])
+        i += 1u64
+    }
+}
+
+/// Write a list of `f64` values prefixed by `count_type`.
+pub fn PlyWriter.write_list_f64(
+    mut w: PlyWriter,
+    count_type: ScalarType,
+    items: [f64],
+) fails { PlyError } {
+    w.write_list_count(count_type, items.len())?
+    let i: u64 = 0u64
+    while i < items.len() {
+        w.write_f64(items[i])
+        i += 1u64
+    }
+}
+
+/// Terminate the current element record (`\n` in `Ascii` mode; no-op in binary modes).
+@inline(always)
+pub fn PlyWriter.end_element(mut w: PlyWriter) {
+    if w.encoding is .Ascii {
+        w.buf.push_byte('\n')
+        w.at_line_start = true
+    }
+}
+
+/// Write an owned `PropertyValue`, verifying it matches the declared `PropertyType`.
+pub fn PlyWriter.write_property_value(
+    mut w: PlyWriter,
+    pt: PropertyType,
+    val: PropertyValue,
+) fails { PlyError } {
+    match pt {
+        .Scalar(st) => match (st, val) {
+            (.Char, .Char(v)) => w.write_i8(v),
+            (.UChar, .UChar(v)) => w.write_u8(v),
+            (.Short, .Short(v)) => w.write_i16(v),
+            (.UShort, .UShort(v)) => w.write_u16(v),
+            (.Int, .Int(v)) => w.write_i32(v),
+            (.UInt, .UInt(v)) => w.write_u32(v),
+            (.Float, .Float(v)) => w.write_f32(v),
+            (.Double, .Double(v)) => w.write_f64(v),
+            _ => fail PlyError.new(.TypeMismatch),
+        },
+        .List { count_type, item_type } => match (item_type, val) {
+            (.Char, .ListChar(vs)) => w.write_list_i8(count_type, vs.view_of())?,
+            (.UChar, .ListUChar(vs)) => w.write_list_u8(count_type, vs.view_of())?,
+            (.Short, .ListShort(vs)) => w.write_list_i16(count_type, vs.view_of())?,
+            (.UShort, .ListUShort(vs)) => w.write_list_u16(count_type, vs.view_of())?,
+            (.Int, .ListInt(vs)) => w.write_list_i32(count_type, vs.view_of())?,
+            (.UInt, .ListUInt(vs)) => w.write_list_u32(count_type, vs.view_of())?,
+            (.Float, .ListFloat(vs)) => w.write_list_f32(count_type, vs.view_of())?,
+            (.Double, .ListDouble(vs)) => w.write_list_f64(count_type, vs.view_of())?,
+            _ => fail PlyError.new(.TypeMismatch),
+        },
+    }
+}
+
+/// Validate consistency and write an entire `PlyDocument` (header + all element blocks).
+pub fn PlyWriter.write_document(mut w: PlyWriter, doc: PlyDocument) fails { PlyError } {
+    if doc.elements.len() != doc.header.elements.len() {
+        fail PlyError.new(.InconsistentWriter)
+    }
+    let en: u64 = doc.header.elements.len()
+    let ci: u64 = 0u64
+    while ci < en {
+        if doc.elements[ci].name != doc.header.elements[ci].name {
+            fail PlyError.new(.InconsistentWriter)
+        }
+        if doc.elements[ci].records.len() != doc.header.elements[ci].count {
+            fail PlyError.new(.InconsistentWriter)
+        }
+        ci += 1u64
+    }
+
+    w.write_header(doc.header)?
+
+    let ei: u64 = 0u64
+    while ei < en {
+        let pn: u64 = doc.header.elements[ei].properties.len()
+        let rn: u64 = doc.elements[ei].records.len()
+        let ri: u64 = 0u64
+        while ri < rn {
+            if doc.elements[ei].records[ri].values.len() != pn {
+                fail PlyError.new(.InconsistentWriter)
+            }
+            let pi: u64 = 0u64
+            while pi < pn {
+                let pt: PropertyType = doc.header.elements[ei].properties[pi].data_type
+                w.write_property_value(pt, doc.elements[ei].records[ri].values[pi])?
+                pi += 1u64
+            }
+            w.end_element()
+            ri += 1u64
+        }
+        ei += 1u64
+    }
+}
+
+/// One-shot convenience encoder serializing a complete `PlyDocument` into a `Vec<u8>`.
+pub fn write_document(doc: PlyDocument) -> Vec<u8> fails { PlyError } {
+    let w: PlyWriter = PlyWriter.with_capacity(doc.header.encoding, 1024u64)
+    w.write_document(doc)?
+    w.into_vec()
+}

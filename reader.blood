@@ -1,0 +1,2296 @@
+/// Zero-allocation streaming readers (`BinaryElementReader`, `BinaryListView`,
+/// `AsciiLineReader`, `AsciiTokenCursor`, `PlyCursor`), owned document API (`PlyDocument`,
+/// `PropertyValue`, `parse_document`), and typed 3D mesh helpers (`read_vertices_xyz`,
+/// `read_faces_indices`) for Stanford PLY 1.0 across all three official encodings.
+namespace ply_mesh
+
+// Exact IEEE-754 f32 powers of 10 (10^0..=10^10 are exact in 24-bit significand).
+const POW10_F32: [f32; 11] = [
+    1.0f32,
+    10.0f32,
+    100.0f32,
+    1000.0f32,
+    10000.0f32,
+    100000.0f32,
+    1000000.0f32,
+    10000000.0f32,
+    100000000.0f32,
+    1000000000.0f32,
+    10000000000.0f32,
+]
+
+// Exact IEEE-754 f64 powers of 10 (10^0..=10^22 are exact in 53-bit significand).
+const POW10_F64: [f64; 23] = [
+    1.0,
+    10.0,
+    100.0,
+    1000.0,
+    10000.0,
+    100000.0,
+    1000000.0,
+    10000000.0,
+    100000000.0,
+    1000000000.0,
+    10000000000.0,
+    100000000000.0,
+    1000000000000.0,
+    10000000000000.0,
+    100000000000000.0,
+    1000000000000000.0,
+    10000000000000000.0,
+    100000000000000000.0,
+    1000000000000000000.0,
+    10000000000000000000.0,
+    100000000000000000000.0,
+    1000000000000000000000.0,
+    10000000000000000000000.0,
+]
+
+// Maximum pre-allocated Vec capacity cap for untrusted headers (prevents OOM before EOF check).
+const MAX_PREALLOC_CAP: u64 = 65_536u64
+
+// ---------------------------------------------------------------------------
+// Two's-Complement Bit Cast Helpers (Zero-Alloc, Zero-Trap)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn u8_to_i8(v: u8) -> i8 {
+    v.to_i8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u16_to_i16(v: u16) -> i16 {
+    v.to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn u32_to_i32(v: u32) -> i32 {
+    v.to_i32()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i64_to_i8_checked(v: i64, line: u64, off: u64) -> i8 fails { PlyError } {
+    if v < -128i64 || v > 127i64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    v.to_i8()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i64_to_i16_checked(v: i64, line: u64, off: u64) -> i16 fails { PlyError } {
+    if v < -32768i64 || v > 32767i64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    v.to_i16()
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn i64_to_i32_checked(v: i64, line: u64, off: u64) -> i32 fails { PlyError } {
+    if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    v.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII Numeric Parsers
+// ---------------------------------------------------------------------------
+
+/// Parse a signed decimal integer from raw ASCII bytes (`[+-]?[0-9]+`).
+@inline
+pub fn parse_ascii_i64(raw: [u8], line: u64, off: u64) -> i64 fails { PlyError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = raw[0u64]
+    if c0 == '-' {
+        neg = true
+        idx = 1u64
+    } else if c0 == '+' {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    let limit: u64 = if neg { 9_223_372_036_854_775_808u64 } else { 9_223_372_036_854_775_807u64 }
+    let limit_div10: u64 = limit / 10u64
+    let limit_rem10: u64 = limit % 10u64
+    let acc: u64 = 0u64
+    while idx < n {
+        let b: u8 = raw[idx]
+        if b < '0' || b > '9' {
+            fail PlyError.at(line, off, .InvalidInteger)
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > limit_div10 || (acc == limit_div10 && d > limit_rem10) {
+            fail PlyError.at(line, off, .InvalidInteger)
+        }
+        acc = acc * 10u64 + d
+        idx += 1u64
+    }
+    if neg {
+        if acc == 9_223_372_036_854_775_808u64 {
+            return std.i64.MIN
+        }
+        return 0i64 - acc.to_i64()
+    }
+    acc.to_i64()
+}
+
+/// Parse an unsigned decimal integer from raw ASCII bytes (`[+]?[0-9]+`).
+@inline
+pub fn parse_ascii_u64(raw: [u8], line: u64, off: u64) -> u64 fails { PlyError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    let idx: u64 = if raw[0u64] == '+' { 1u64 } else { 0u64 }
+    if idx >= n {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    let acc: u64 = 0u64
+    while idx < n {
+        let b: u8 = raw[idx]
+        if b < '0' || b > '9' {
+            fail PlyError.at(line, off, .InvalidInteger)
+        }
+        let d: u64 = (b - '0').to_u64()
+        if acc > 1_844_674_407_370_955_161u64
+            || (acc == 1_844_674_407_370_955_161u64 && d > 5u64)
+        {
+            fail PlyError.at(line, off, .InvalidInteger)
+        }
+        acc = acc * 10u64 + d
+        idx += 1u64
+    }
+    acc
+}
+
+@inline(always)
+priv fn parse_ascii_i8(raw: [u8], line: u64, off: u64) -> i8 fails { PlyError } {
+    let v: i64 = parse_ascii_i64(raw, line, off)?
+    i64_to_i8_checked(v, line, off)?
+}
+
+@inline(always)
+priv fn parse_ascii_u8(raw: [u8], line: u64, off: u64) -> u8 fails { PlyError } {
+    let v: u64 = parse_ascii_u64(raw, line, off)?
+    if v > 255u64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    v.to_u8()
+}
+
+@inline(always)
+priv fn parse_ascii_i16(raw: [u8], line: u64, off: u64) -> i16 fails { PlyError } {
+    let v: i64 = parse_ascii_i64(raw, line, off)?
+    i64_to_i16_checked(v, line, off)?
+}
+
+@inline(always)
+priv fn parse_ascii_u16(raw: [u8], line: u64, off: u64) -> u16 fails { PlyError } {
+    let v: u64 = parse_ascii_u64(raw, line, off)?
+    if v > 65_535u64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    v.to_u16()
+}
+
+@inline(always)
+priv fn parse_ascii_i32(raw: [u8], line: u64, off: u64) -> i32 fails { PlyError } {
+    let v: i64 = parse_ascii_i64(raw, line, off)?
+    i64_to_i32_checked(v, line, off)?
+}
+
+@inline(always)
+priv fn parse_ascii_u32(raw: [u8], line: u64, off: u64) -> u32 fails { PlyError } {
+    let v: u64 = parse_ascii_u64(raw, line, off)?
+    if v > 4_294_967_295u64 {
+        fail PlyError.at(line, off, .InvalidInteger)
+    }
+    v.to_u32()
+}
+
+/// Validate that a fallback float token is strict numeric syntax (rejecting non-finite
+/// words like `NaN`/`inf` and malformed sign/dot/exponent forms).
+@cold
+priv fn parse_ascii_f64_fallback(raw: [u8], line: u64, off: u64) -> f64 fails { PlyError } {
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    if i < n && (raw[i] == '+' || raw[i] == '-') {
+        i += 1u64
+    }
+    let digits: u64 = 0u64
+    while i < n && raw[i] >= '0' && raw[i] <= '9' {
+        digits += 1u64
+        i += 1u64
+    }
+    if i < n && raw[i] == '.' {
+        i += 1u64
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            digits += 1u64
+            i += 1u64
+        }
+    }
+    if digits == 0u64 {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    if i < n && (raw[i] == 'e' || raw[i] == 'E') {
+        i += 1u64
+        if i < n && (raw[i] == '+' || raw[i] == '-') {
+            i += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while i < n && raw[i] >= '0' && raw[i] <= '9' {
+            exp_digits += 1u64
+            i += 1u64
+        }
+        if exp_digits == 0u64 {
+            fail PlyError.at(line, off, .InvalidFloat)
+        }
+    }
+    if i != n {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    std.num.parse_f64_bytes(raw) catch {
+        std.Malformed { .. } => fail PlyError.at(line, off, .InvalidFloat),
+    }
+}
+
+/// Fast zero-allocation `f32` parser from raw ASCII bytes.
+///
+/// Uses an exact single-rounding IEEE-754 `f32` fast path when the decimal significand fits
+/// in 24 bits (`<= 16,777,215`) and the fractional exponent is `<= 10` (avoiding `f64 -> f32`
+/// double-rounding), falling back to `std.num.parse_f64_bytes` for longer/scientific values.
+@inline
+pub fn parse_ascii_f32(raw: [u8], line: u64, off: u64) -> f32 fails { PlyError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = raw[0u64]
+    if c0 == '-' {
+        neg = true
+        idx = 1u64
+    } else if c0 == '+' {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    let mantissa: u64 = 0u64
+    let digits: u64 = 0u64
+    let frac: u64 = 0u64
+    let in_frac: bool = false
+    let exact_ok: bool = true
+
+    while idx < n {
+        let b: u8 = raw[idx]
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+            let d: u64 = (b - '0').to_u64()
+            if exact_ok {
+                if mantissa <= 1_677_721u64 {
+                    let next_m: u64 = mantissa * 10u64 + d
+                    if next_m <= 16_777_215u64 {
+                        mantissa = next_m
+                    } else {
+                        exact_ok = false
+                    }
+                } else {
+                    exact_ok = false
+                }
+            }
+            if in_frac {
+                frac += 1u64
+                if frac > 10u64 {
+                    exact_ok = false
+                }
+            }
+            idx += 1u64
+        } else if b == '.' && !in_frac {
+            in_frac = true
+            idx += 1u64
+        } else {
+            return parse_ascii_f64_fallback(raw, line, off)?.to_f32()
+        }
+    }
+
+    if digits == 0u64 {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    if !exact_ok {
+        return parse_ascii_f64_fallback(raw, line, off)?.to_f32()
+    }
+    if mantissa == 0u64 {
+        return if neg { std.f32.from_bits(0x8000_0000u32) } else { 0.0f32 }
+    }
+    let mag: f32 = if frac == 0u64 {
+        mantissa.to_f32()
+    } else {
+        mantissa.to_f32() / POW10_F32[frac]
+    }
+    if neg { -mag } else { mag }
+}
+
+/// Fast zero-allocation `f64` parser from raw ASCII bytes.
+///
+/// Uses an exact single-rounding IEEE-754 `f64` fast path when the decimal significand fits
+/// in 53 bits (`<= 9,007,199,254,740,991`) and fractional digits `<= 22`, falling back to
+/// `std.num.parse_f64_bytes` for longer/scientific notation.
+@inline
+pub fn parse_ascii_f64(raw: [u8], line: u64, off: u64) -> f64 fails { PlyError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    let c0: u8 = raw[0u64]
+    if c0 == '-' {
+        neg = true
+        idx = 1u64
+    } else if c0 == '+' {
+        idx = 1u64
+    }
+    if idx >= n {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    let mantissa: u64 = 0u64
+    let digits: u64 = 0u64
+    let frac: u64 = 0u64
+    let in_frac: bool = false
+    let exact_ok: bool = true
+
+    while idx < n {
+        let b: u8 = raw[idx]
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+            let d: u64 = (b - '0').to_u64()
+            if exact_ok {
+                if mantissa <= 900_719_925_474_099u64 {
+                    let next_m: u64 = mantissa * 10u64 + d
+                    if next_m <= 9_007_199_254_740_991u64 {
+                        mantissa = next_m
+                    } else {
+                        exact_ok = false
+                    }
+                } else {
+                    exact_ok = false
+                }
+            }
+            if in_frac {
+                frac += 1u64
+                if frac > 22u64 {
+                    exact_ok = false
+                }
+            }
+            idx += 1u64
+        } else if b == '.' && !in_frac {
+            in_frac = true
+            idx += 1u64
+        } else {
+            return parse_ascii_f64_fallback(raw, line, off)?
+        }
+    }
+
+    if digits == 0u64 {
+        fail PlyError.at(line, off, .InvalidFloat)
+    }
+    if !exact_ok {
+        return parse_ascii_f64_fallback(raw, line, off)?
+    }
+    if mantissa == 0u64 {
+        return if neg { std.f64.from_bits(0x8000_0000_0000_0000u64) } else { 0.0 }
+    }
+    let mag: f64 = if frac == 0u64 {
+        mantissa.to_f64()
+    } else {
+        mantissa.to_f64() / POW10_F64[frac]
+    }
+    if neg { -mag } else { mag }
+}
+
+// ---------------------------------------------------------------------------
+// ScalarValue (Copy, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Copyable, allocation-free typed scalar value decoded from any PLY encoding.
+@derive(Copy, Eq, Show)
+pub enum ScalarValue {
+    Char(i8)
+    UChar(u8)
+    Short(i16)
+    UShort(u16)
+    Int(i32)
+    UInt(u32)
+    Float(f32)
+    Double(f64)
+}
+
+/// Return the `ScalarType` corresponding to `v`.
+@inline(always)
+pub fn ScalarValue.scalar_type(v: ScalarValue) -> ScalarType {
+    match v {
+        .Char(_) => .Char,
+        .UChar(_) => .UChar,
+        .Short(_) => .Short,
+        .UShort(_) => .UShort,
+        .Int(_) => .Int,
+        .UInt(_) => .UInt,
+        .Float(_) => .Float,
+        .Double(_) => .Double,
+    }
+}
+
+/// Convert any numeric `ScalarValue` to `f32`.
+@inline(always)
+pub fn ScalarValue.as_f32(v: ScalarValue) -> f32 {
+    match v {
+        .Char(x) => x.to_f32(),
+        .UChar(x) => x.to_f32(),
+        .Short(x) => x.to_f32(),
+        .UShort(x) => x.to_f32(),
+        .Int(x) => x.to_f32(),
+        .UInt(x) => x.to_f32(),
+        .Float(x) => x,
+        .Double(x) => x.to_f32(),
+    }
+}
+
+/// Convert any numeric `ScalarValue` to `f64`.
+@inline(always)
+pub fn ScalarValue.as_f64(v: ScalarValue) -> f64 {
+    match v {
+        .Char(x) => x.to_f64(),
+        .UChar(x) => x.to_f64(),
+        .Short(x) => x.to_f64(),
+        .UShort(x) => x.to_f64(),
+        .Int(x) => x.to_f64(),
+        .UInt(x) => x.to_f64(),
+        .Float(x) => x.to_f64(),
+        .Double(x) => x,
+    }
+}
+
+/// Convert an integer `ScalarValue` to `i64`, failing with `TypeMismatch` on floats.
+@inline(always)
+pub fn ScalarValue.as_i64(v: ScalarValue) -> i64 fails { PlyError } {
+    match v {
+        .Char(x) => x.to_i64(),
+        .UChar(x) => x.to_i64(),
+        .Short(x) => x.to_i64(),
+        .UShort(x) => x.to_i64(),
+        .Int(x) => x.to_i64(),
+        .UInt(x) => x.to_i64(),
+        .Float(_) | .Double(_) => fail PlyError.new(.TypeMismatch),
+    }
+}
+
+/// Convert an integer `ScalarValue` to `i32`, failing with `TypeMismatch` on floats or overflow.
+@inline(always)
+pub fn ScalarValue.as_i32(v: ScalarValue) -> i32 fails { PlyError } {
+    let n: i64 = v.as_i64()?
+    if n < -2_147_483_648i64 || n > 2_147_483_647i64 {
+        fail PlyError.new(.CountOverflow)
+    }
+    n.to_i32()
+}
+
+/// Convert a non-negative integer `ScalarValue` to `u64`, failing on negative or float values.
+@inline(always)
+pub fn ScalarValue.as_u64(v: ScalarValue) -> u64 fails { PlyError } {
+    match v {
+        .Char(x) => if x < 0i8 { fail PlyError.new(.InvalidListCountType) } else { x.to_u64() },
+        .UChar(x) => x.to_u64(),
+        .Short(x) => if x < 0i16 { fail PlyError.new(.InvalidListCountType) } else { x.to_u64() },
+        .UShort(x) => x.to_u64(),
+        .Int(x) => if x < 0i32 { fail PlyError.new(.InvalidListCountType) } else { x.to_u64() },
+        .UInt(x) => x.to_u64(),
+        .Float(_) | .Double(_) => fail PlyError.new(.InvalidListCountType),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Binary Streaming Reader (`BinaryListView` + `BinaryElementReader`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy, `@derive(Copy)` view over a binary PLY list property (`0` heap allocations).
+///
+/// Borrows directly from the underlying PLY byte buffer and decodes elements on demand
+/// according to `item_type` and `little_endian`.
+@derive(Copy)
+pub struct BinaryListView {
+    priv bytes: [u8]
+    priv count: u64
+    priv item_type: ScalarType
+    priv little_endian: bool
+}
+
+/// Number of items in this list.
+@inline(always)
+pub fn BinaryListView.len(v: BinaryListView) -> u64 {
+    v.count
+}
+
+/// True if the list has zero items.
+@inline(always)
+pub fn BinaryListView.is_empty(v: BinaryListView) -> bool {
+    v.count == 0u64
+}
+
+/// Declared item scalar type of this list.
+@inline(always)
+pub fn BinaryListView.item_type(v: BinaryListView) -> ScalarType {
+    v.item_type
+}
+
+/// Raw underlying binary bytes of all items in the list.
+@inline(always)
+pub fn BinaryListView.as_bytes(v: BinaryListView) -> [u8] {
+    v.bytes
+}
+
+/// Read item `idx` as `i8` (must have `item_type == .Char` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_i8(v: BinaryListView, idx: u64) -> i8 fails { PlyError } {
+    if !(v.item_type is .Char) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    u8_to_i8(v.bytes[idx])
+}
+
+/// Read item `idx` as `u8` (must have `item_type == .UChar` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_u8(v: BinaryListView, idx: u64) -> u8 fails { PlyError } {
+    if !(v.item_type is .UChar) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    v.bytes[idx]
+}
+
+/// Read item `idx` as `i16` (must have `item_type == .Short` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_i16(v: BinaryListView, idx: u64) -> i16 fails { PlyError } {
+    if !(v.item_type is .Short) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    let at: u64 = idx << 1u64
+    let raw: u16 = if v.little_endian {
+        std.bytes.load_u16_le(v.bytes, at)
+    } else {
+        std.bytes.load_u16_be(v.bytes, at)
+    }
+    u16_to_i16(raw)
+}
+
+/// Read item `idx` as `u16` (must have `item_type == .UShort` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_u16(v: BinaryListView, idx: u64) -> u16 fails { PlyError } {
+    if !(v.item_type is .UShort) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    let at: u64 = idx << 1u64
+    if v.little_endian {
+        std.bytes.load_u16_le(v.bytes, at)
+    } else {
+        std.bytes.load_u16_be(v.bytes, at)
+    }
+}
+
+/// Read item `idx` as `i32` (must have `item_type == .Int` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_i32(v: BinaryListView, idx: u64) -> i32 fails { PlyError } {
+    if !(v.item_type is .Int) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    let at: u64 = idx << 2u64
+    let raw: u32 = if v.little_endian {
+        std.bytes.load_u32_le(v.bytes, at)
+    } else {
+        std.bytes.load_u32_be(v.bytes, at)
+    }
+    u32_to_i32(raw)
+}
+
+/// Read item `idx` as `u32` (must have `item_type == .UInt` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_u32(v: BinaryListView, idx: u64) -> u32 fails { PlyError } {
+    if !(v.item_type is .UInt) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    let at: u64 = idx << 2u64
+    if v.little_endian {
+        std.bytes.load_u32_le(v.bytes, at)
+    } else {
+        std.bytes.load_u32_be(v.bytes, at)
+    }
+}
+
+/// Read item `idx` as `f32` (must have `item_type == .Float` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_f32(v: BinaryListView, idx: u64) -> f32 fails { PlyError } {
+    if !(v.item_type is .Float) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    let at: u64 = idx << 2u64
+    let bits: u32 = if v.little_endian {
+        std.bytes.load_u32_le(v.bytes, at)
+    } else {
+        std.bytes.load_u32_be(v.bytes, at)
+    }
+    std.f32.from_bits(bits)
+}
+
+/// Read item `idx` as `f64` (must have `item_type == .Double` and `idx < len`).
+@inline(always)
+pub fn BinaryListView.get_f64(v: BinaryListView, idx: u64) -> f64 fails { PlyError } {
+    if !(v.item_type is .Double) {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if idx >= v.count {
+        fail PlyError.new(.TruncatedList)
+    }
+    let at: u64 = idx << 3u64
+    let bits: u64 = if v.little_endian {
+        std.bytes.load_u64_le(v.bytes, at)
+    } else {
+        std.bytes.load_u64_be(v.bytes, at)
+    }
+    std.f64.from_bits(bits)
+}
+
+/// Read item `idx` as a typed `ScalarValue` with zero heap allocations.
+@inline
+pub fn BinaryListView.get_scalar(v: BinaryListView, idx: u64) -> ScalarValue fails { PlyError } {
+    match v.item_type {
+        .Char => .Char(v.get_i8(idx)?),
+        .UChar => .UChar(v.get_u8(idx)?),
+        .Short => .Short(v.get_i16(idx)?),
+        .UShort => .UShort(v.get_u16(idx)?),
+        .Int => .Int(v.get_i32(idx)?),
+        .UInt => .UInt(v.get_u32(idx)?),
+        .Float => .Float(v.get_f32(idx)?),
+        .Double => .Double(v.get_f64(idx)?),
+    }
+}
+
+/// Zero-allocation streaming binary PLY cursor supporting both `BinaryLittleEndian` and
+/// `BinaryBigEndian` payloads.
+@derive(Copy)
+pub struct BinaryElementReader {
+    priv data: [u8]
+    priv pos: u64
+    priv little_endian: bool
+}
+
+/// Construct a `BinaryElementReader` at `payload_offset` for `encoding` (rejects `.Ascii`).
+@inline(always)
+pub fn BinaryElementReader.new(
+    data: [u8],
+    payload_offset: u64,
+    encoding: Encoding,
+) -> BinaryElementReader fails { PlyError } {
+    if !encoding.is_binary() {
+        fail PlyError.at_offset(payload_offset, .EncodingMismatch)
+    }
+    if payload_offset > data.len() {
+        fail PlyError.at_offset(payload_offset, .TruncatedPayload)
+    }
+    BinaryElementReader {
+        data,
+        pos: payload_offset,
+        little_endian: encoding.is_little_endian(),
+    }
+}
+
+/// Construct a `BinaryElementReader` positioned at `header.payload_offset`.
+@inline(always)
+pub fn BinaryElementReader.from_header(
+    data: [u8],
+    header: Header,
+) -> BinaryElementReader fails { PlyError } {
+    BinaryElementReader.new(data, header.payload_offset, header.encoding)?
+}
+
+/// Construct a little-endian `BinaryElementReader` at `offset` (clamped if needed via `new`).
+@inline(always)
+pub fn BinaryElementReader.little_endian(data: [u8], offset: u64) -> BinaryElementReader {
+    let p: u64 = if offset > data.len() { data.len() } else { offset }
+    BinaryElementReader { data, pos: p, little_endian: true }
+}
+
+/// Construct a big-endian `BinaryElementReader` at `offset`.
+@inline(always)
+pub fn BinaryElementReader.big_endian(data: [u8], offset: u64) -> BinaryElementReader {
+    let p: u64 = if offset > data.len() { data.len() } else { offset }
+    BinaryElementReader { data, pos: p, little_endian: false }
+}
+
+/// Current byte offset in the underlying buffer.
+@inline(always)
+pub fn BinaryElementReader.pos(r: BinaryElementReader) -> u64 {
+    r.pos
+}
+
+/// Unread bytes remaining in the buffer.
+@inline(always)
+pub fn BinaryElementReader.remaining(r: BinaryElementReader) -> u64 {
+    let n: u64 = r.data.len()
+    if r.pos >= n { 0u64 } else { n - r.pos }
+}
+
+/// True if no unread bytes remain.
+@inline(always)
+pub fn BinaryElementReader.is_eof(r: BinaryElementReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// True when reading little-endian binary payloads.
+@inline(always)
+pub fn BinaryElementReader.is_little_endian(r: BinaryElementReader) -> bool {
+    r.little_endian
+}
+
+/// Binary encoding of this reader (`BinaryLittleEndian` or `BinaryBigEndian`).
+@inline(always)
+pub fn BinaryElementReader.encoding(r: BinaryElementReader) -> Encoding {
+    if r.little_endian { .BinaryLittleEndian } else { .BinaryBigEndian }
+}
+
+/// Read a signed 8-bit integer (`char`/`int8`).
+@inline(always)
+pub fn BinaryElementReader.read_i8(mut r: BinaryElementReader) -> i8 fails { PlyError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let v: u8 = r.data[at]
+    r.pos = at + 1u64
+    u8_to_i8(v)
+}
+
+/// Read an unsigned 8-bit integer (`uchar`/`uint8`).
+@inline(always)
+pub fn BinaryElementReader.read_u8(mut r: BinaryElementReader) -> u8 fails { PlyError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let v: u8 = r.data[at]
+    r.pos = at + 1u64
+    v
+}
+
+/// Read a signed 16-bit integer (`short`/`int16`).
+@inline(always)
+pub fn BinaryElementReader.read_i16(mut r: BinaryElementReader) -> i16 fails { PlyError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u16 = if r.little_endian {
+        std.bytes.load_u16_le(r.data, at)
+    } else {
+        std.bytes.load_u16_be(r.data, at)
+    }
+    r.pos = at + 2u64
+    u16_to_i16(raw)
+}
+
+/// Read an unsigned 16-bit integer (`ushort`/`uint16`).
+@inline(always)
+pub fn BinaryElementReader.read_u16(mut r: BinaryElementReader) -> u16 fails { PlyError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u16 = if r.little_endian {
+        std.bytes.load_u16_le(r.data, at)
+    } else {
+        std.bytes.load_u16_be(r.data, at)
+    }
+    r.pos = at + 2u64
+    raw
+}
+
+/// Read a signed 32-bit integer (`int`/`int32`).
+@inline(always)
+pub fn BinaryElementReader.read_i32(mut r: BinaryElementReader) -> i32 fails { PlyError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u32 = if r.little_endian {
+        std.bytes.load_u32_le(r.data, at)
+    } else {
+        std.bytes.load_u32_be(r.data, at)
+    }
+    r.pos = at + 4u64
+    u32_to_i32(raw)
+}
+
+/// Read an unsigned 32-bit integer (`uint`/`uint32`).
+@inline(always)
+pub fn BinaryElementReader.read_u32(mut r: BinaryElementReader) -> u32 fails { PlyError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u32 = if r.little_endian {
+        std.bytes.load_u32_le(r.data, at)
+    } else {
+        std.bytes.load_u32_be(r.data, at)
+    }
+    r.pos = at + 4u64
+    raw
+}
+
+/// Read a 32-bit IEEE-754 float (`float`/`float32`).
+@inline(always)
+pub fn BinaryElementReader.read_f32(mut r: BinaryElementReader) -> f32 fails { PlyError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let bits: u32 = if r.little_endian {
+        std.bytes.load_u32_le(r.data, at)
+    } else {
+        std.bytes.load_u32_be(r.data, at)
+    }
+    r.pos = at + 4u64
+    std.f32.from_bits(bits)
+}
+
+/// Read a 64-bit IEEE-754 double (`double`/`float64`).
+@inline(always)
+pub fn BinaryElementReader.read_f64(mut r: BinaryElementReader) -> f64 fails { PlyError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let bits: u64 = if r.little_endian {
+        std.bytes.load_u64_le(r.data, at)
+    } else {
+        std.bytes.load_u64_be(r.data, at)
+    }
+    r.pos = at + 8u64
+    std.f64.from_bits(bits)
+}
+
+/// Read a dynamically typed scalar property with zero heap allocations.
+@inline
+pub fn BinaryElementReader.read_scalar(
+    mut r: BinaryElementReader,
+    st: ScalarType,
+) -> ScalarValue fails { PlyError } {
+    match st {
+        .Char => .Char(r.read_i8()?),
+        .UChar => .UChar(r.read_u8()?),
+        .Short => .Short(r.read_i16()?),
+        .UShort => .UShort(r.read_u16()?),
+        .Int => .Int(r.read_i32()?),
+        .UInt => .UInt(r.read_u32()?),
+        .Float => .Float(r.read_f32()?),
+        .Double => .Double(r.read_f64()?),
+    }
+}
+
+/// Read a binary list length prefix according to `count_type`, rejecting float count types
+/// and negative signed counts.
+@inline(always)
+pub fn BinaryElementReader.read_list_count(
+    mut r: BinaryElementReader,
+    count_type: ScalarType,
+) -> u64 fails { PlyError } {
+    let at: u64 = r.pos
+    match count_type {
+        .UChar => r.read_u8()?.to_u64(),
+        .UShort => r.read_u16()?.to_u64(),
+        .UInt => r.read_u32()?.to_u64(),
+        .Char => {
+            let v: i8 = r.read_i8()?
+            if v < 0i8 {
+                fail PlyError.at_offset(at, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Short => {
+            let v: i16 = r.read_i16()?
+            if v < 0i16 {
+                fail PlyError.at_offset(at, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Int => {
+            let v: i32 = r.read_i32()?
+            if v < 0i32 {
+                fail PlyError.at_offset(at, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Float | .Double => fail PlyError.at_offset(at, .InvalidListCountType),
+    }
+}
+
+/// Read a binary list property as a zero-allocation `BinaryListView`, validating bounds and
+/// advancing the cursor past all `count` items in O(1) time.
+@inline(always)
+pub fn BinaryElementReader.read_list_view(
+    mut r: BinaryElementReader,
+    count_type: ScalarType,
+    item_type: ScalarType,
+) -> BinaryListView fails { PlyError } {
+    let count: u64 = r.read_list_count(count_type)?
+    let item_sz: u64 = item_type.byte_size()
+    let rem: u64 = r.data.len() - r.pos
+    if count > rem / item_sz {
+        fail PlyError.at_offset(r.pos, .TruncatedList)
+    }
+    let byte_len: u64 = count * item_sz
+    let start: u64 = r.pos
+    r.pos = start + byte_len
+    BinaryListView {
+        bytes: r.data[start..start + byte_len],
+        count,
+        item_type,
+        little_endian: r.little_endian,
+    }
+}
+
+/// Advance the binary reader past `n` raw bytes, failing with `TruncatedPayload` if short.
+@inline(always)
+pub fn BinaryElementReader.skip_bytes(mut r: BinaryElementReader, n: u64) fails { PlyError } {
+    if r.data.len() - r.pos < n {
+        fail PlyError.at_offset(r.pos, .TruncatedPayload)
+    }
+    r.pos += n
+}
+
+/// Skip a single binary property (scalar or variable-length list).
+@inline
+pub fn BinaryElementReader.skip_property(
+    mut r: BinaryElementReader,
+    pt: PropertyType,
+) fails { PlyError } {
+    match pt {
+        .Scalar(st) => r.skip_bytes(st.byte_size())?,
+        .List { count_type, item_type } => {
+            let _ = r.read_list_view(count_type, item_type)?
+        },
+    }
+}
+
+/// Skip all instances of `elem` in a binary payload (O(1) stride skip when `elem` has no lists).
+pub fn BinaryElementReader.skip_elements(
+    mut r: BinaryElementReader,
+    elem: ElementDef,
+) fails { PlyError } {
+    if elem.fixed_stride() is .Some(stride) {
+        let rem: u64 = r.data.len() - r.pos
+        if stride > 0u64 && elem.count > rem / stride {
+            fail PlyError.at_offset(r.pos, .TruncatedPayload)
+        }
+        r.pos += elem.count * stride
+        return
+    }
+    let i: u64 = 0u64
+    let pn: u64 = elem.properties.len()
+    while i < elem.count {
+        let pi: u64 = 0u64
+        while pi < pn {
+            r.skip_property(elem.properties[pi].data_type)?
+            pi += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc ASCII Streaming Reader (`AsciiTokenCursor` + `AsciiLineReader`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation horizontal whitespace tokenizer over a single ASCII PLY element line.
+@derive(Copy)
+pub struct AsciiTokenCursor {
+    priv bytes: [u8]
+    priv pos: u64
+    priv line: u64
+    priv base_offset: u64
+}
+
+/// Construct an `AsciiTokenCursor` directly over a line byte slice.
+@inline(always)
+pub fn AsciiTokenCursor.new(bytes: [u8], line: u64, base_offset: u64) -> AsciiTokenCursor {
+    AsciiTokenCursor { bytes, pos: 0u64, line, base_offset }
+}
+
+/// Underlying raw line bytes (excluding trailing `\r`/`\n`).
+@inline(always)
+pub fn AsciiTokenCursor.bytes(c: AsciiTokenCursor) -> [u8] {
+    c.bytes
+}
+
+/// 1-indexed line number of this ASCII record.
+@inline(always)
+pub fn AsciiTokenCursor.line(c: AsciiTokenCursor) -> u64 {
+    c.line
+}
+
+/// True if no non-whitespace tokens remain on this line.
+@inline(always)
+pub fn AsciiTokenCursor.is_exhausted(c: AsciiTokenCursor) -> bool {
+    !has_more_horiz_tokens(c.bytes, c.pos)
+}
+
+/// Verify no unexpected trailing tokens remain on this ASCII element line.
+@inline(always)
+pub fn AsciiTokenCursor.expect_end(c: AsciiTokenCursor) fails { PlyError } {
+    if has_more_horiz_tokens(c.bytes, c.pos) {
+        fail PlyError.at(c.line, c.base_offset + c.pos, .TrailingTokens)
+    }
+}
+
+/// Slice the next whitespace-delimited token on this line with zero heap allocations.
+@inline(always)
+pub fn AsciiTokenCursor.next_token(mut c: AsciiTokenCursor) -> Option<[u8]> {
+    let bytes: [u8] = c.bytes
+    let n: u64 = bytes.len()
+    let pos: u64 = c.pos
+    while pos < n && is_horiz_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= n {
+        c.pos = pos
+        return .None
+    }
+    let start: u64 = pos
+    while pos < n && !is_horiz_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    c.pos = pos
+    .Some(bytes[start..pos])
+}
+
+@inline(always)
+priv fn require_line_token(
+    mut c: AsciiTokenCursor,
+    missing_kind: PlyErrorKind,
+) -> ([u8], u64) fails { PlyError } {
+    let bytes: [u8] = c.bytes
+    let n: u64 = bytes.len()
+    let pos: u64 = c.pos
+    while pos < n && is_horiz_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    if pos >= n {
+        c.pos = pos
+        fail PlyError.at(c.line, c.base_offset + pos, missing_kind)
+    }
+    let start: u64 = pos
+    while pos < n && !is_horiz_ws(bytes[pos]) {
+        pos += 1u64
+    }
+    c.pos = pos
+    (bytes[start..pos], c.base_offset + start)
+}
+
+/// Read an ASCII `char`/`int8` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_i8(mut c: AsciiTokenCursor) -> i8 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_i8(tok, c.line, off)?
+}
+
+/// Read an ASCII `uchar`/`uint8` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_u8(mut c: AsciiTokenCursor) -> u8 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_u8(tok, c.line, off)?
+}
+
+/// Read an ASCII `short`/`int16` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_i16(mut c: AsciiTokenCursor) -> i16 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_i16(tok, c.line, off)?
+}
+
+/// Read an ASCII `ushort`/`uint16` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_u16(mut c: AsciiTokenCursor) -> u16 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_u16(tok, c.line, off)?
+}
+
+/// Read an ASCII `int`/`int32` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_i32(mut c: AsciiTokenCursor) -> i32 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_i32(tok, c.line, off)?
+}
+
+/// Read an ASCII `uint`/`uint32` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_u32(mut c: AsciiTokenCursor) -> u32 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_u32(tok, c.line, off)?
+}
+
+/// Read an ASCII `float`/`float32` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_f32(mut c: AsciiTokenCursor) -> f32 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_f32(tok, c.line, off)?
+}
+
+/// Read an ASCII `double`/`float64` token.
+@inline(always)
+pub fn AsciiTokenCursor.read_f64(mut c: AsciiTokenCursor) -> f64 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .MissingPropertyValue)?
+    parse_ascii_f64(tok, c.line, off)?
+}
+
+/// Read a dynamically typed ASCII scalar property with zero heap allocations.
+@inline
+pub fn AsciiTokenCursor.read_scalar(
+    mut c: AsciiTokenCursor,
+    st: ScalarType,
+) -> ScalarValue fails { PlyError } {
+    match st {
+        .Char => .Char(c.read_i8()?),
+        .UChar => .UChar(c.read_u8()?),
+        .Short => .Short(c.read_i16()?),
+        .UShort => .UShort(c.read_u16()?),
+        .Int => .Int(c.read_i32()?),
+        .UInt => .UInt(c.read_u32()?),
+        .Float => .Float(c.read_f32()?),
+        .Double => .Double(c.read_f64()?),
+    }
+}
+
+/// Read an ASCII list count prefix validated against `count_type`.
+@inline(always)
+pub fn AsciiTokenCursor.read_list_count(
+    mut c: AsciiTokenCursor,
+    count_type: ScalarType,
+) -> u64 fails { PlyError } {
+    let off0: u64 = c.base_offset + c.pos
+    match count_type {
+        .UChar => c.read_u8()?.to_u64(),
+        .UShort => c.read_u16()?.to_u64(),
+        .UInt => c.read_u32()?.to_u64(),
+        .Char => {
+            let v: i8 = c.read_i8()?
+            if v < 0i8 {
+                fail PlyError.at(c.line, off0, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Short => {
+            let v: i16 = c.read_i16()?
+            if v < 0i16 {
+                fail PlyError.at(c.line, off0, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Int => {
+            let v: i32 = c.read_i32()?
+            if v < 0i32 {
+                fail PlyError.at(c.line, off0, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Float | .Double => fail PlyError.at(c.line, off0, .InvalidListCountType),
+    }
+}
+
+/// Read an ASCII list item token (reporting `TruncatedList` if the line runs out mid-list).
+@inline(always)
+pub fn AsciiTokenCursor.read_list_i32(mut c: AsciiTokenCursor) -> i32 fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .TruncatedList)?
+    parse_ascii_i32(tok, c.line, off)?
+}
+
+/// Read a dynamically typed ASCII list item token (reporting `TruncatedList` if missing).
+@inline
+pub fn AsciiTokenCursor.read_list_scalar(
+    mut c: AsciiTokenCursor,
+    item_type: ScalarType,
+) -> ScalarValue fails { PlyError } {
+    let (tok, off): ([u8], u64) = require_line_token(mut c, .TruncatedList)?
+    match item_type {
+        .Char => .Char(parse_ascii_i8(tok, c.line, off)?),
+        .UChar => .UChar(parse_ascii_u8(tok, c.line, off)?),
+        .Short => .Short(parse_ascii_i16(tok, c.line, off)?),
+        .UShort => .UShort(parse_ascii_u16(tok, c.line, off)?),
+        .Int => .Int(parse_ascii_i32(tok, c.line, off)?),
+        .UInt => .UInt(parse_ascii_u32(tok, c.line, off)?),
+        .Float => .Float(parse_ascii_f32(tok, c.line, off)?),
+        .Double => .Double(parse_ascii_f64(tok, c.line, off)?),
+    }
+}
+
+/// Skip a single ASCII property (scalar or list) while validating its token structure.
+@inline
+pub fn AsciiTokenCursor.skip_property(
+    mut c: AsciiTokenCursor,
+    pt: PropertyType,
+) fails { PlyError } {
+    match pt {
+        .Scalar(_) => {
+            let _ = require_line_token(mut c, .MissingPropertyValue)?
+        },
+        .List { count_type, .. } => {
+            let count: u64 = c.read_list_count(count_type)?
+            let i: u64 = 0u64
+            while i < count {
+                let _ = require_line_token(mut c, .TruncatedList)?
+                i += 1u64
+            }
+        },
+    }
+}
+
+/// Zero-allocation line-by-line streaming reader for ASCII PLY payloads (`\n` and `\r\n`).
+@derive(Copy)
+pub struct AsciiLineReader {
+    priv data: [u8]
+    priv pos: u64
+    priv line: u64
+}
+
+/// Construct an `AsciiLineReader` starting at `payload_offset` (payload line 1).
+@inline(always)
+pub fn AsciiLineReader.new(data: [u8], payload_offset: u64) -> AsciiLineReader {
+    let p: u64 = if payload_offset > data.len() { data.len() } else { payload_offset }
+    AsciiLineReader { data, pos: p, line: 1u64 }
+}
+
+/// Construct an `AsciiLineReader` from a parsed `Header`, rejecting binary encodings.
+@inline(always)
+pub fn AsciiLineReader.from_header(
+    data: [u8],
+    header: Header,
+) -> AsciiLineReader fails { PlyError } {
+    if !(header.encoding is .Ascii) {
+        fail PlyError.at_offset(header.payload_offset, .EncodingMismatch)
+    }
+    if header.payload_offset > data.len() {
+        fail PlyError.at_offset(header.payload_offset, .TruncatedPayload)
+    }
+    AsciiLineReader { data, pos: header.payload_offset, line: 1u64 }
+}
+
+/// Current byte offset in the input buffer.
+@inline(always)
+pub fn AsciiLineReader.pos(r: AsciiLineReader) -> u64 {
+    r.pos
+}
+
+/// Current 1-indexed payload line number.
+@inline(always)
+pub fn AsciiLineReader.line(r: AsciiLineReader) -> u64 {
+    r.line
+}
+
+/// Unread bytes remaining in the input buffer.
+@inline(always)
+pub fn AsciiLineReader.remaining(r: AsciiLineReader) -> u64 {
+    let n: u64 = r.data.len()
+    if r.pos >= n { 0u64 } else { n - r.pos }
+}
+
+/// True when the reader has reached EOF.
+@inline(always)
+pub fn AsciiLineReader.is_eof(r: AsciiLineReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Yield the next line as a zero-allocation `AsciiTokenCursor`, or `.None` at EOF.
+@inline(always)
+pub fn AsciiLineReader.next_line(mut r: AsciiLineReader) -> Option<AsciiTokenCursor> {
+    let data: [u8] = r.data
+    let n: u64 = data.len()
+    let start: u64 = r.pos
+    if start >= n {
+        return .None
+    }
+    let nl: u64 = std.bytes.find_byte(data, start, n, '\n')
+    let next_pos: u64 = if nl < n { nl + 1u64 } else { n }
+    let end: u64 = if nl < n {
+        if nl > start && data[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+    } else {
+        if n > start && data[n - 1u64] == '\r' { n - 1u64 } else { n }
+    }
+    let line_no: u64 = r.line
+    r.pos = next_pos
+    r.line = line_no + 1u64
+    .Some(AsciiTokenCursor {
+        bytes: data[start..end],
+        pos: 0u64,
+        line: line_no,
+        base_offset: start,
+    })
+}
+
+/// Require the next ASCII element line, failing with `TruncatedPayload` at EOF.
+@inline(always)
+pub fn AsciiLineReader.require_line(mut r: AsciiLineReader) -> AsciiTokenCursor fails { PlyError } {
+    let .Some(cur) = r.next_line() else {
+        fail PlyError.at(r.line, r.pos, .TruncatedPayload)
+    }
+    cur
+}
+
+/// Skip `count` ASCII element lines (failing with `TruncatedPayload` if EOF occurs early).
+pub fn AsciiLineReader.skip_lines(mut r: AsciiLineReader, count: u64) fails { PlyError } {
+    let i: u64 = 0u64
+    while i < count {
+        let _ = r.require_line()?
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unified Zero-Alloc Cursor (`PlyCursor`) Across All 3 Encodings
+// ---------------------------------------------------------------------------
+
+/// Unified `@derive(Copy)` zero-allocation streaming payload cursor supporting `Ascii`,
+/// `BinaryLittleEndian`, and `BinaryBigEndian` through a single interface.
+@derive(Copy)
+pub struct PlyCursor {
+    priv data: [u8]
+    priv pos: u64
+    priv line: u64
+    priv encoding: Encoding
+}
+
+/// Create a `PlyCursor` positioned at `payload_offset` for `encoding`.
+@inline(always)
+pub fn PlyCursor.new(data: [u8], payload_offset: u64, encoding: Encoding) -> PlyCursor {
+    let p: u64 = if payload_offset > data.len() { data.len() } else { payload_offset }
+    PlyCursor { data, pos: p, line: 1u64, encoding }
+}
+
+/// Create a `PlyCursor` positioned at `header.payload_offset` using `header.encoding`.
+@inline(always)
+pub fn PlyCursor.from_header(data: [u8], header: Header) -> PlyCursor {
+    PlyCursor.new(data, header.payload_offset, header.encoding)
+}
+
+/// Current byte offset in the input buffer.
+@inline(always)
+pub fn PlyCursor.pos(c: PlyCursor) -> u64 {
+    c.pos
+}
+
+/// Current 1-indexed payload line number (for ASCII mode).
+@inline(always)
+pub fn PlyCursor.line(c: PlyCursor) -> u64 {
+    c.line
+}
+
+/// Active payload encoding.
+@inline(always)
+pub fn PlyCursor.encoding(c: PlyCursor) -> Encoding {
+    c.encoding
+}
+
+/// Remaining unread bytes in the buffer.
+@inline(always)
+pub fn PlyCursor.remaining(c: PlyCursor) -> u64 {
+    let n: u64 = c.data.len()
+    if c.pos >= n { 0u64 } else { n - c.pos }
+}
+
+/// True if the cursor has reached EOF.
+@inline(always)
+pub fn PlyCursor.is_eof(c: PlyCursor) -> bool {
+    c.pos >= c.data.len()
+}
+
+/// Obtain a `BinaryElementReader` at the cursor's current position (fails on `Ascii`).
+@inline(always)
+pub fn PlyCursor.as_binary(c: PlyCursor) -> BinaryElementReader fails { PlyError } {
+    BinaryElementReader.new(c.data, c.pos, c.encoding)?
+}
+
+/// Obtain an `AsciiLineReader` at the cursor's current position (fails on binary encodings).
+@inline(always)
+pub fn PlyCursor.as_ascii(c: PlyCursor) -> AsciiLineReader fails { PlyError } {
+    if !(c.encoding is .Ascii) {
+        fail PlyError.at_offset(c.pos, .EncodingMismatch)
+    }
+    AsciiLineReader { data: c.data, pos: c.pos, line: c.line }
+}
+
+@inline(always)
+priv fn ply_cursor_ascii_token(
+    mut c: PlyCursor,
+    missing_kind: PlyErrorKind,
+) -> ([u8], u64) fails { PlyError } {
+    let data: [u8] = c.data
+    let n: u64 = data.len()
+    let pos: u64 = c.pos
+    while pos < n && is_horiz_ws(data[pos]) {
+        pos += 1u64
+    }
+    if pos >= n || data[pos] == '\n' || data[pos] == '\r' {
+        c.pos = pos
+        fail PlyError.at(c.line, pos, missing_kind)
+    }
+    let start: u64 = pos
+    while pos < n && !is_horiz_ws(data[pos]) && data[pos] != '\n' && data[pos] != '\r' {
+        pos += 1u64
+    }
+    c.pos = pos
+    (data[start..pos], start)
+}
+
+/// Read an `i8` (`char`/`int8`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_i8(mut c: PlyCursor) -> i8 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_i8(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if at >= c.data.len() {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    c.pos = at + 1u64
+    u8_to_i8(c.data[at])
+}
+
+/// Read a `u8` (`uchar`/`uint8`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_u8(mut c: PlyCursor) -> u8 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_u8(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if at >= c.data.len() {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    c.pos = at + 1u64
+    c.data[at]
+}
+
+/// Read an `i16` (`short`/`int16`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_i16(mut c: PlyCursor) -> i16 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_i16(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 2u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u16 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u16_le(c.data, at)
+    } else {
+        std.bytes.load_u16_be(c.data, at)
+    }
+    c.pos = at + 2u64
+    u16_to_i16(raw)
+}
+
+/// Read a `u16` (`ushort`/`uint16`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_u16(mut c: PlyCursor) -> u16 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_u16(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 2u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u16 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u16_le(c.data, at)
+    } else {
+        std.bytes.load_u16_be(c.data, at)
+    }
+    c.pos = at + 2u64
+    raw
+}
+
+/// Read an `i32` (`int`/`int32`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_i32(mut c: PlyCursor) -> i32 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_i32(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u32 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u32_le(c.data, at)
+    } else {
+        std.bytes.load_u32_be(c.data, at)
+    }
+    c.pos = at + 4u64
+    u32_to_i32(raw)
+}
+
+/// Read a `u32` (`uint`/`uint32`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_u32(mut c: PlyCursor) -> u32 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_u32(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let raw: u32 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u32_le(c.data, at)
+    } else {
+        std.bytes.load_u32_be(c.data, at)
+    }
+    c.pos = at + 4u64
+    raw
+}
+
+/// Read an `f32` (`float`/`float32`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_f32(mut c: PlyCursor) -> f32 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_f32(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let bits: u32 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u32_le(c.data, at)
+    } else {
+        std.bytes.load_u32_be(c.data, at)
+    }
+    c.pos = at + 4u64
+    std.f32.from_bits(bits)
+}
+
+/// Read an `f64` (`double`/`float64`) across any of the 3 encodings.
+@inline(always)
+pub fn PlyCursor.read_f64(mut c: PlyCursor) -> f64 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+        return parse_ascii_f64(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 8u64 {
+        fail PlyError.at_offset(at, .TruncatedPayload)
+    }
+    let bits: u64 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u64_le(c.data, at)
+    } else {
+        std.bytes.load_u64_be(c.data, at)
+    }
+    c.pos = at + 8u64
+    std.f64.from_bits(bits)
+}
+
+/// Read any `ScalarType` into a zero-alloc `ScalarValue` across all 3 encodings.
+@inline
+pub fn PlyCursor.read_scalar(mut c: PlyCursor, st: ScalarType) -> ScalarValue fails { PlyError } {
+    match st {
+        .Char => .Char(c.read_i8()?),
+        .UChar => .UChar(c.read_u8()?),
+        .Short => .Short(c.read_i16()?),
+        .UShort => .UShort(c.read_u16()?),
+        .Int => .Int(c.read_i32()?),
+        .UInt => .UInt(c.read_u32()?),
+        .Float => .Float(c.read_f32()?),
+        .Double => .Double(c.read_f64()?),
+    }
+}
+
+/// Read a list count prefix across all 3 encodings, rejecting float count types and negative counts.
+@inline(always)
+pub fn PlyCursor.read_list_count(
+    mut c: PlyCursor,
+    count_type: ScalarType,
+) -> u64 fails { PlyError } {
+    let off0: u64 = c.pos
+    let line0: u64 = if c.encoding is .Ascii { c.line } else { 0u64 }
+    match count_type {
+        .UChar => c.read_u8()?.to_u64(),
+        .UShort => c.read_u16()?.to_u64(),
+        .UInt => c.read_u32()?.to_u64(),
+        .Char => {
+            let v: i8 = c.read_i8()?
+            if v < 0i8 {
+                fail PlyError.at(line0, off0, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Short => {
+            let v: i16 = c.read_i16()?
+            if v < 0i16 {
+                fail PlyError.at(line0, off0, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Int => {
+            let v: i32 = c.read_i32()?
+            if v < 0i32 {
+                fail PlyError.at(line0, off0, .InvalidListCountType)
+            }
+            v.to_u64()
+        },
+        .Float | .Double => fail PlyError.at(line0, off0, .InvalidListCountType),
+    }
+}
+
+/// Read a list item `i32` across all 3 encodings (reports `TruncatedList` when cut short).
+@inline(always)
+pub fn PlyCursor.read_list_i32(mut c: PlyCursor) -> i32 fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .TruncatedList)?
+        return parse_ascii_i32(tok, c.line, off)?
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < 4u64 {
+        fail PlyError.at_offset(at, .TruncatedList)
+    }
+    let raw: u32 = if c.encoding is .BinaryLittleEndian {
+        std.bytes.load_u32_le(c.data, at)
+    } else {
+        std.bytes.load_u32_be(c.data, at)
+    }
+    c.pos = at + 4u64
+    u32_to_i32(raw)
+}
+
+/// Read a dynamically typed list item across all 3 encodings (reports `TruncatedList` if short).
+@inline
+pub fn PlyCursor.read_list_scalar(
+    mut c: PlyCursor,
+    item_type: ScalarType,
+) -> ScalarValue fails { PlyError } {
+    if c.encoding is .Ascii {
+        let (tok, off): ([u8], u64) = ply_cursor_ascii_token(mut c, .TruncatedList)?
+        return match item_type {
+            .Char => .Char(parse_ascii_i8(tok, c.line, off)?),
+            .UChar => .UChar(parse_ascii_u8(tok, c.line, off)?),
+            .Short => .Short(parse_ascii_i16(tok, c.line, off)?),
+            .UShort => .UShort(parse_ascii_u16(tok, c.line, off)?),
+            .Int => .Int(parse_ascii_i32(tok, c.line, off)?),
+            .UInt => .UInt(parse_ascii_u32(tok, c.line, off)?),
+            .Float => .Float(parse_ascii_f32(tok, c.line, off)?),
+            .Double => .Double(parse_ascii_f64(tok, c.line, off)?),
+        }
+    }
+    let at: u64 = c.pos
+    if c.data.len() - at < item_type.byte_size() {
+        fail PlyError.at_offset(at, .TruncatedList)
+    }
+    c.read_scalar(item_type)?
+}
+
+/// Finish reading the current element record:
+/// - In `Ascii` mode: verifies no trailing tokens remain on the line and consumes `\r\n`/`\n` (or EOF).
+/// - In binary modes: no-op.
+@inline(always)
+pub fn PlyCursor.end_element(mut c: PlyCursor) fails { PlyError } {
+    if !(c.encoding is .Ascii) {
+        return
+    }
+    let data: [u8] = c.data
+    let n: u64 = data.len()
+    let pos: u64 = c.pos
+    while pos < n && is_horiz_ws(data[pos]) {
+        pos += 1u64
+    }
+    if pos >= n {
+        c.pos = pos
+        return
+    }
+    if data[pos] == '\r' {
+        pos += 1u64
+        if pos < n && data[pos] == '\n' {
+            pos += 1u64
+        }
+        c.pos = pos
+        c.line += 1u64
+        return
+    }
+    if data[pos] == '\n' {
+        c.pos = pos + 1u64
+        c.line += 1u64
+        return
+    }
+    fail PlyError.at(c.line, pos, .TrailingTokens)
+}
+
+/// Skip the remainder of the current ASCII element line (including line ending); no-op in binary mode.
+@inline(always)
+pub fn PlyCursor.skip_to_next_line(mut c: PlyCursor) {
+    if !(c.encoding is .Ascii) {
+        return
+    }
+    let n: u64 = c.data.len()
+    let nl: u64 = std.bytes.find_byte(c.data, c.pos, n, '\n')
+    c.pos = if nl < n { nl + 1u64 } else { n }
+    c.line += 1u64
+}
+
+/// Skip one property (scalar or list) across any encoding.
+@inline
+pub fn PlyCursor.skip_property(mut c: PlyCursor, pt: PropertyType) fails { PlyError } {
+    if c.encoding is .Ascii {
+        match pt {
+            .Scalar(_) => {
+                let _ = ply_cursor_ascii_token(mut c, .MissingPropertyValue)?
+            },
+            .List { count_type, .. } => {
+                let count: u64 = c.read_list_count(count_type)?
+                let i: u64 = 0u64
+                while i < count {
+                    let _ = ply_cursor_ascii_token(mut c, .TruncatedList)?
+                    i += 1u64
+                }
+            },
+        }
+        return
+    }
+    match pt {
+        .Scalar(st) => {
+            let sz: u64 = st.byte_size()
+            if c.data.len() - c.pos < sz {
+                fail PlyError.at_offset(c.pos, .TruncatedPayload)
+            }
+            c.pos += sz
+        },
+        .List { count_type, item_type } => {
+            let count: u64 = c.read_list_count(count_type)?
+            let sz: u64 = item_type.byte_size()
+            let rem: u64 = c.data.len() - c.pos
+            if count > rem / sz {
+                fail PlyError.at_offset(c.pos, .TruncatedList)
+            }
+            c.pos += count * sz
+        },
+    }
+}
+
+/// Skip all `elem.count` instances of `elem` across any encoding.
+pub fn PlyCursor.skip_elements(mut c: PlyCursor, elem: ElementDef) fails { PlyError } {
+    if c.encoding is .Ascii {
+        let i: u64 = 0u64
+        while i < elem.count {
+            if c.pos >= c.data.len() {
+                fail PlyError.at(c.line, c.pos, .TruncatedPayload)
+            }
+            c.skip_to_next_line()
+            i += 1u64
+        }
+        return
+    }
+    if elem.fixed_stride() is .Some(stride) {
+        let rem: u64 = c.data.len() - c.pos
+        if stride > 0u64 && elem.count > rem / stride {
+            fail PlyError.at_offset(c.pos, .TruncatedPayload)
+        }
+        c.pos += elem.count * stride
+        return
+    }
+    let i: u64 = 0u64
+    let pn: u64 = elem.properties.len()
+    while i < elem.count {
+        let pi: u64 = 0u64
+        while pi < pn {
+            c.skip_property(elem.properties[pi].data_type)?
+            pi += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned Document API (`PropertyValue`, `ElementRecord`, `ElementBlock`, `PlyDocument`)
+// ---------------------------------------------------------------------------
+
+/// Owned dynamic property value covering all 8 scalar and 8 list Stanford PLY types.
+@derive(Eq, Show)
+pub enum PropertyValue {
+    Char(i8)
+    UChar(u8)
+    Short(i16)
+    UShort(u16)
+    Int(i32)
+    UInt(u32)
+    Float(f32)
+    Double(f64)
+    ListChar(Vec<i8>)
+    ListUChar(Vec<u8>)
+    ListShort(Vec<i16>)
+    ListUShort(Vec<u16>)
+    ListInt(Vec<i32>)
+    ListUInt(Vec<u32>)
+    ListFloat(Vec<f32>)
+    ListDouble(Vec<f64>)
+}
+
+/// Owned record for one element instance (`values[i]` corresponds to `ElementDef.properties[i]`).
+@derive(Eq, Show)
+pub struct ElementRecord {
+    pub values: Vec<PropertyValue>
+}
+
+/// Construct an empty `ElementRecord`.
+pub fn ElementRecord.new() -> ElementRecord {
+    ElementRecord { values: Vec.new<PropertyValue>() }
+}
+
+/// Number of property values stored in this record.
+@inline(always)
+pub fn ElementRecord.len(rec: ElementRecord) -> u64 {
+    rec.values.len()
+}
+
+/// Owned block of all instances belonging to one declared PLY element (e.g., `"vertex"`).
+@derive(Eq, Show)
+pub struct ElementBlock {
+    pub name: str
+    pub records: Vec<ElementRecord>
+}
+
+/// Construct an empty `ElementBlock`.
+pub fn ElementBlock.new(name: str) -> ElementBlock {
+    ElementBlock {
+        name: name.clone(),
+        records: Vec.new<ElementRecord>(),
+    }
+}
+
+/// Complete owned in-memory PLY document (`Header` + parallel `ElementBlock` list).
+@derive(Eq, Show)
+pub struct PlyDocument {
+    pub header: Header
+    pub elements: Vec<ElementBlock>
+}
+
+/// Construct an empty `PlyDocument` with `encoding`.
+pub fn PlyDocument.new(encoding: Encoding) -> PlyDocument {
+    PlyDocument {
+        header: Header.new(encoding),
+        elements: Vec.new<ElementBlock>(),
+    }
+}
+
+/// Find an `ElementBlock` by exact element name, returning its 0-based index in `doc.elements`.
+pub fn PlyDocument.find_block(doc: PlyDocument, name: str) -> Option<u64> {
+    let n: u64 = doc.elements.len()
+    let i: u64 = 0u64
+    while i < n {
+        if doc.elements[i].name == name {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@inline(always)
+priv fn capped_cap(requested: u64, remaining: u64) -> u64 {
+    let m: u64 = if requested < remaining { requested } else { remaining }
+    if m < MAX_PREALLOC_CAP { m } else { MAX_PREALLOC_CAP }
+}
+
+priv fn read_owned_property(
+    mut cur: PlyCursor,
+    pt: PropertyType,
+) -> PropertyValue fails { PlyError } {
+    match pt {
+        .Scalar(st) => match st {
+            .Char => .Char(cur.read_i8()?),
+            .UChar => .UChar(cur.read_u8()?),
+            .Short => .Short(cur.read_i16()?),
+            .UShort => .UShort(cur.read_u16()?),
+            .Int => .Int(cur.read_i32()?),
+            .UInt => .UInt(cur.read_u32()?),
+            .Float => .Float(cur.read_f32()?),
+            .Double => .Double(cur.read_f64()?),
+        },
+        .List { count_type, item_type } => {
+            let count: u64 = cur.read_list_count(count_type)?
+            let rem: u64 = cur.remaining()
+            if cur.encoding.is_binary() {
+                let isz: u64 = item_type.byte_size()
+                if count > rem / isz {
+                    fail PlyError.at_offset(cur.pos, .TruncatedList)
+                }
+            }
+            let cap: u64 = capped_cap(count, rem)
+            match item_type {
+                .Char => {
+                    let out: Vec<i8> = Vec.with_capacity<i8>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .Char(v) = cur.read_list_scalar(.Char)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListChar(move out)
+                },
+                .UChar => {
+                    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .UChar(v) = cur.read_list_scalar(.UChar)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListUChar(move out)
+                },
+                .Short => {
+                    let out: Vec<i16> = Vec.with_capacity<i16>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .Short(v) = cur.read_list_scalar(.Short)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListShort(move out)
+                },
+                .UShort => {
+                    let out: Vec<u16> = Vec.with_capacity<u16>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .UShort(v) = cur.read_list_scalar(.UShort)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListUShort(move out)
+                },
+                .Int => {
+                    let out: Vec<i32> = Vec.with_capacity<i32>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        out.push(cur.read_list_i32()?)
+                        i += 1u64
+                    }
+                    .ListInt(move out)
+                },
+                .UInt => {
+                    let out: Vec<u32> = Vec.with_capacity<u32>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .UInt(v) = cur.read_list_scalar(.UInt)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListUInt(move out)
+                },
+                .Float => {
+                    let out: Vec<f32> = Vec.with_capacity<f32>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .Float(v) = cur.read_list_scalar(.Float)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListFloat(move out)
+                },
+                .Double => {
+                    let out: Vec<f64> = Vec.with_capacity<f64>(cap)
+                    let i: u64 = 0u64
+                    while i < count {
+                        let .Double(v) = cur.read_list_scalar(.Double)? else {
+                            fail PlyError.new(.TypeMismatch)
+                        }
+                        out.push(v)
+                        i += 1u64
+                    }
+                    .ListDouble(move out)
+                },
+            }
+        },
+    }
+}
+
+/// Parse an entire Stanford PLY 1.0 file (header + all elements/properties) into an owned
+/// `PlyDocument`, enforcing `max_element_count`.
+pub fn parse_document_with_max_count(
+    data: [u8],
+    max_element_count: u64,
+) -> PlyDocument fails { PlyError } {
+    let header: Header = parse_header_with_max_count(data, max_element_count)?
+    let cur: PlyCursor = PlyCursor.from_header(data, header)
+    let elem_n: u64 = header.elements.len()
+    let blocks: Vec<ElementBlock> = Vec.with_capacity<ElementBlock>(elem_n)
+
+    let ei: u64 = 0u64
+    while ei < elem_n {
+        let count: u64 = header.elements[ei].count
+        let prop_n: u64 = header.elements[ei].properties.len()
+        let cap: u64 = capped_cap(count, cur.remaining())
+        let records: Vec<ElementRecord> = Vec.with_capacity<ElementRecord>(cap)
+
+        let ri: u64 = 0u64
+        while ri < count {
+            if cur.encoding is .Ascii && cur.is_eof() {
+                fail PlyError.at(cur.line, cur.pos, .TruncatedPayload)
+            }
+            let vals: Vec<PropertyValue> = Vec.with_capacity<PropertyValue>(prop_n)
+            let pi: u64 = 0u64
+            while pi < prop_n {
+                let pt: PropertyType = header.elements[ei].properties[pi].data_type
+                vals.push(read_owned_property(mut cur, pt)?)
+                pi += 1u64
+            }
+            cur.end_element()?
+            records.push(ElementRecord { values: move vals })
+            ri += 1u64
+        }
+
+        blocks.push(ElementBlock {
+            name: header.elements[ei].name.clone(),
+            records: move records,
+        })
+        ei += 1u64
+    }
+
+    PlyDocument { header, elements: move blocks }
+}
+
+/// Parse an entire Stanford PLY 1.0 file into an owned `PlyDocument` using `DEFAULT_MAX_ELEMENT_COUNT`.
+pub fn parse_document(data: [u8]) -> PlyDocument fails { PlyError } {
+    parse_document_with_max_count(data, DEFAULT_MAX_ELEMENT_COUNT)?
+}
+
+// ---------------------------------------------------------------------------
+// High-Speed Typed 3D Mesh Helpers (`Vertex3`, `FaceIndices`)
+// ---------------------------------------------------------------------------
+
+/// Compact 3D vertex position (`f32` x, y, z).
+@derive(Copy, Eq, Show)
+pub struct Vertex3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+/// Polygon face vertex-index list (`i32` indices, supporting triangles, quads, and n-gons).
+@derive(Eq, Show)
+pub struct FaceIndices {
+    pub indices: Vec<i32>
+}
+
+/// Fast typed helper extracting `(x, y, z)` coordinates from the `"vertex"` element of any
+/// ASCII or binary PLY file, cleanly skipping preceding elements and any extra vertex
+/// attributes (normals, RGB colors, UVs, Gaussian Splatting spherical harmonics, etc.).
+pub fn read_vertices_xyz(data: [u8]) -> Vec<Vertex3> fails { PlyError } {
+    let header: Header = parse_header(data)?
+    let .Some(v_idx) = header.find_element("vertex") else {
+        fail PlyError.new(.ElementNotFound)
+    }
+    let .Some(ix) = header.elements[v_idx].find_property("x") else {
+        fail PlyError.new(.PropertyNotFound)
+    }
+    let .Some(iy) = header.elements[v_idx].find_property("y") else {
+        fail PlyError.new(.PropertyNotFound)
+    }
+    let .Some(iz) = header.elements[v_idx].find_property("z") else {
+        fail PlyError.new(.PropertyNotFound)
+    }
+    if !header.elements[v_idx].properties[ix].data_type.is_scalar()
+        || !header.elements[v_idx].properties[iy].data_type.is_scalar()
+        || !header.elements[v_idx].properties[iz].data_type.is_scalar()
+    {
+        fail PlyError.new(.TypeMismatch)
+    }
+
+    let cur: PlyCursor = PlyCursor.from_header(data, header)
+    let ei: u64 = 0u64
+    while ei < v_idx {
+        cur.skip_elements(header.elements[ei])?
+        ei += 1u64
+    }
+
+    let count: u64 = header.elements[v_idx].count
+    let prop_n: u64 = header.elements[v_idx].properties.len()
+    let out: Vec<Vertex3> = Vec.with_capacity<Vertex3>(capped_cap(count, cur.remaining()))
+
+    // Fast path: standard contiguous leading `(float x, float y, float z)` in binary mode
+    let is_fast_xyz_f32: bool = cur.encoding.is_binary()
+        && ix == 0u64
+        && iy == 1u64
+        && iz == 2u64
+        && header.elements[v_idx].properties[0u64].data_type == .Scalar(.Float)
+        && header.elements[v_idx].properties[1u64].data_type == .Scalar(.Float)
+        && header.elements[v_idx].properties[2u64].data_type == .Scalar(.Float)
+    if is_fast_xyz_f32 {
+        if header.elements[v_idx].fixed_stride() is .Some(stride) {
+            let tail: u64 = stride - 12u64
+            let bin: BinaryElementReader = cur.as_binary()?
+            if stride > 0u64 && count > bin.remaining() / stride {
+                fail PlyError.at_offset(bin.pos(), .TruncatedPayload)
+            }
+            let i: u64 = 0u64
+            while i < count {
+                let x: f32 = bin.read_f32()?
+                let y: f32 = bin.read_f32()?
+                let z: f32 = bin.read_f32()?
+                if tail > 0u64 {
+                    bin.skip_bytes(tail)?
+                }
+                out.push(Vertex3 { x, y, z })
+                i += 1u64
+            }
+            return out
+        }
+    }
+
+    let i: u64 = 0u64
+    while i < count {
+        if cur.encoding is .Ascii && cur.is_eof() {
+            fail PlyError.at(cur.line, cur.pos, .TruncatedPayload)
+        }
+        let x: f32 = 0.0f32
+        let y: f32 = 0.0f32
+        let z: f32 = 0.0f32
+        let pi: u64 = 0u64
+        while pi < prop_n {
+            let pt: PropertyType = header.elements[v_idx].properties[pi].data_type
+            if pi == ix || pi == iy || pi == iz {
+                let .Scalar(st) = pt else { fail PlyError.new(.TypeMismatch) }
+                let sv: ScalarValue = cur.read_scalar(st)?
+                let fv: f32 = sv.as_f32()
+                if pi == ix { x = fv } else if pi == iy { y = fv } else { z = fv }
+            } else {
+                cur.skip_property(pt)?
+            }
+            pi += 1u64
+        }
+        cur.end_element()?
+        out.push(Vertex3 { x, y, z })
+        i += 1u64
+    }
+    out
+}
+
+/// Fast typed helper extracting polygon face index lists from the `"face"` element's
+/// `"vertex_indices"` (or `"vertex_index"`) list property across all 3 PLY encodings.
+pub fn read_faces_indices(data: [u8]) -> Vec<FaceIndices> fails { PlyError } {
+    let header: Header = parse_header(data)?
+    let .Some(f_idx) = header.find_element("face") else {
+        fail PlyError.new(.ElementNotFound)
+    }
+    let prop_opt: Option<u64> = header.elements[f_idx].find_property("vertex_indices")
+    let p_idx: u64 = match prop_opt {
+        .Some(idx) => idx,
+        .None => {
+            let .Some(alt) = header.elements[f_idx].find_property("vertex_index") else {
+                fail PlyError.new(.PropertyNotFound)
+            }
+            alt
+        },
+    }
+    let .List { count_type, item_type } = header.elements[f_idx].properties[p_idx].data_type else {
+        fail PlyError.new(.TypeMismatch)
+    }
+    if !item_type.is_integer() {
+        fail PlyError.new(.TypeMismatch)
+    }
+
+    let cur: PlyCursor = PlyCursor.from_header(data, header)
+    let ei: u64 = 0u64
+    while ei < f_idx {
+        cur.skip_elements(header.elements[ei])?
+        ei += 1u64
+    }
+
+    let count: u64 = header.elements[f_idx].count
+    let prop_n: u64 = header.elements[f_idx].properties.len()
+    let out: Vec<FaceIndices> = Vec.with_capacity<FaceIndices>(capped_cap(count, cur.remaining()))
+
+    let i: u64 = 0u64
+    while i < count {
+        if cur.encoding is .Ascii && cur.is_eof() {
+            fail PlyError.at(cur.line, cur.pos, .TruncatedPayload)
+        }
+        let indices: Vec<i32> = Vec.new<i32>()
+        let pi: u64 = 0u64
+        while pi < prop_n {
+            if pi == p_idx {
+                let lcount: u64 = cur.read_list_count(count_type)?
+                if cur.encoding.is_binary() && lcount > cur.remaining() / item_type.byte_size() {
+                    fail PlyError.at_offset(cur.pos, .TruncatedList)
+                }
+                let lcap: u64 = capped_cap(lcount, cur.remaining())
+                indices = Vec.with_capacity<i32>(lcap)
+                let li: u64 = 0u64
+                while li < lcount {
+                    if item_type is .Int {
+                        indices.push(cur.read_list_i32()?)
+                    } else {
+                        let sv: ScalarValue = cur.read_list_scalar(item_type)?
+                        indices.push(sv.as_i32()?)
+                    }
+                    li += 1u64
+                }
+            } else {
+                cur.skip_property(header.elements[f_idx].properties[pi].data_type)?
+            }
+            pi += 1u64
+        }
+        cur.end_element()?
+        out.push(FaceIndices { indices: move indices })
+        i += 1u64
+    }
+    out
+}
