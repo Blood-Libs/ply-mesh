@@ -1,8 +1,18 @@
 # `ply_mesh` — Pure Blood Zero-Alloc Stanford PLY 1.0 Parser & Writer
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ply-mesh@v0.1.0 --name ply_mesh` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/ply-mesh/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/ply-mesh/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/ply-mesh@v0.1.0 --name ply_mesh`
+> **Docs & Benchmarks:** [blood-libs.github.io/ply-mesh/](https://blood-libs.github.io/ply-mesh/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Geospatial, Geometry & 3D
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.122 ms | 0.827 ms | **Blood 6.80× faster** |
+| WASM32 `Oz` gz | 30.2 KiB | 51.9 KiB | -42% |
+| Native ELF / RSS | 192.4 KiB / 1924 KiB | 405.5 KiB / 2184 KiB | -53% ELF |
+| LLVM Tests | 36/36 passed (1.27s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Complete, clean-room, zero-allocation streaming parser, strict header/schema model,
 owned document loader, typed 3D mesh helpers, and canonical writer/encoder for
