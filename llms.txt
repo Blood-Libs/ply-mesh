@@ -1,0 +1,25 @@
+# ply-mesh (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc Stanford PLY 1.0 3D mesh & point-cloud parser & writer supporting ASCII, Binary Little-Endian & Binary Big-Endian with all 16 scalar aliases
+
+- Version: v0.1.0
+- Package name: ply_mesh
+- Install: `blood pkg add github:Blood-Libs/ply-mesh@v0.1.0 --name ply_mesh`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/ply-mesh
+- Docs: https://blood-libs.github.io/ply-mesh/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.122 ms vs Rust 0.827 ms (6.80x Rust/Blood)
+- WASM32: Blood 0.162 ms vs Rust 1.748 ms
+- Native ELF: Blood 192.4 KiB vs Rust 405.5 KiB (-53%)
+- Peak RSS: Blood 1924 KiB vs Rust 2184 KiB (-12%)
+
+## Modules (4 source files, 5416 LOC, 12 pub fn)
+- `error.blood` (98 LOC, 0 pub fn, 2 pub types)
+- `header.blood` (1051 LOC, 3 pub fn, 10 pub types)
+- `reader.blood` (2296 LOC, 8 pub fn, 12 pub types)
+- `writer.blood` (569 LOC, 1 pub fn, 1 pub types)
